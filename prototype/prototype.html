@@ -1,0 +1,2338 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>2D Action Enemy Motion Editor - Direct 4x4 Mesh Drag</title>
+<style>
+  :root {
+    --bg: #11141a;
+    --panel: #181d26;
+    --panel-2: #202734;
+    --border: #2c3546;
+    --text: #e6edf7;
+    --muted: #8f9bb0;
+    --accent: #4ea1ff;
+    --accent-2: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Hiragino Kaku Gothic ProN", sans-serif;
+    font-size: 12px;
+    overflow: hidden;
+  }
+  .app {
+    display: grid;
+    grid-template-rows: 44px 1fr 250px;
+    height: 100vh;
+    width: 100vw;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .header-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 13px;
+    letter-spacing: 0.02em;
+    color: var(--accent);
+  }
+  .main-grid {
+    display: grid;
+    grid-template-columns: 250px 1fr 310px;
+    min-height: 0;
+  }
+  .pane {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .pane:last-child {
+    border-right: none;
+    border-left: 1px solid var(--border);
+  }
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .pane-body {
+    padding: 8px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+  .viewport-wrap {
+    position: relative;
+    background: #0c0f14;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .viewport-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 10px;
+    background: rgba(24, 29, 38, 0.92);
+    border-bottom: 1px solid var(--border);
+    z-index: 2;
+  }
+  .canvas-box {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    user-select: none;
+    touch-action: none;
+  }
+  button, select, input, textarea {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 4px 7px;
+    font-size: 12px;
+  }
+  button {
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover {
+    background: #293244;
+    border-color: #3d4961;
+  }
+  button.primary {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+  }
+  button.primary:hover {
+    background: #2563eb;
+  }
+  button.active {
+    background: #154238;
+    border-color: var(--accent-2);
+    color: #a7f3d0;
+  }
+  button.danger:hover {
+    background: #451a1a;
+    border-color: var(--danger);
+  }
+  input[type="number"] {
+    width: 72px;
+  }
+  input[type="text"] {
+    width: 100%;
+  }
+  label.inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .section {
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section:last-child {
+    border-bottom: none;
+    margin-bottom: 0;
+  }
+  .section-title {
+    font-weight: 700;
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .list-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+    margin-bottom: 3px;
+    background: transparent;
+    border: 1px solid transparent;
+  }
+  .list-item:hover {
+    background: var(--panel-2);
+  }
+  .list-item.selected {
+    background: #1b2e4b;
+    border-color: var(--accent);
+  }
+  .badge {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--panel-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .row-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .field-label {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .field-label input, .field-label select {
+    width: 100%;
+  }
+
+  /* Timeline */
+  .timeline-pane {
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .timeline-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+  }
+  .timeline-body {
+    position: relative;
+    flex: 1;
+    overflow: auto;
+    min-height: 0;
+  }
+  .phases-bar {
+    display: flex;
+    height: 18px;
+    border-bottom: 1px solid var(--border);
+    font-size: 10px;
+    font-weight: 700;
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    background: var(--panel-2);
+  }
+  .phase-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    white-space: nowrap;
+    border-right: 1px solid rgba(255,255,255,0.12);
+  }
+  .track-row {
+    display: grid;
+    grid-template-columns: 170px 1fr;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    min-height: 26px;
+    align-items: center;
+  }
+  .track-label {
+    padding: 3px 8px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .track-lane {
+    position: relative;
+    height: 26px;
+    background: repeating-linear-gradient(
+      to right,
+      rgba(255,255,255,0.03) 0px,
+      rgba(255,255,255,0.03) 1px,
+      transparent 1px,
+      transparent 16px
+    );
+    cursor: pointer;
+  }
+  .kf-dot {
+    position: absolute;
+    top: 50%;
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    margin-top: -5px;
+    transform: rotate(45deg);
+    background: var(--accent);
+    border: 1px solid #fff;
+    cursor: pointer;
+    z-index: 2;
+  }
+  .kf-dot.selected {
+    background: var(--warn);
+    transform: rotate(45deg) scale(1.25);
+    z-index: 4;
+  }
+  .kf-dot.box-kf {
+    background: var(--danger);
+    border-radius: 2px;
+    transform: none;
+  }
+  .kf-dot.ev-kf {
+    background: var(--accent-2);
+    border-radius: 50%;
+    transform: none;
+  }
+  .playhead-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: #ff5577;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  /* Modal */
+  dialog {
+    width: min(820px, 92vw);
+    max-height: 86vh;
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0;
+  }
+  dialog::backdrop {
+    background: rgba(0, 0, 0, 0.65);
+  }
+  .modal-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+    font-weight: 700;
+  }
+  .modal-body {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  textarea.code-area {
+    width: 100%;
+    height: 260px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    background: #0d1016;
+  }
+  .hint {
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="header-group">
+      <span class="brand">2D Action Motion Editor (Mesh Drag)</span>
+      <label class="inline">キャラ:
+        <select id="characterSelect"></select>
+      </label>
+      <label class="inline">アニメ:
+        <select id="animationSelect"></select>
+      </label>
+      <button id="addAnimBtn">+ 新規アニメ</button>
+    </div>
+    <div class="header-group">
+      <button id="importZipBtn" class="primary">ZIP 一括インポート</button>
+      <input type="file" id="zipFileInput" accept=".zip,application/zip" style="display:none" />
+      <button id="exportJsonBtn">JSON＋要約 出力</button>
+      <button id="importJsonBtn">JSON インポート</button>
+      <button id="saveLocalBtn">ブラウザ保存</button>
+    </div>
+  </header>
+
+  <div class="main-grid">
+    <!-- 左ペイン: ボーン階層 & スロット/パーツ -->
+    <div class="pane">
+      <div class="pane-header">
+        <span>階層・パーツ</span>
+        <span class="badge" id="charArchetypeBadge">-</span>
+      </div>
+      <div class="pane-body">
+        <div class="section">
+          <div class="section-title">
+            <span>ボーン階層</span>
+            <button id="addBoneBtn">+ 追加</button>
+          </div>
+          <div id="boneList"></div>
+        </div>
+        <div class="section">
+          <div class="section-title">
+            <span>スロット / パーツ（zOrder）</span>
+            <button id="addPartFileBtn">+ 画像追加</button>
+            <input type="file" id="partFileInput" accept="image/*" style="display:none" />
+          </div>
+          <div id="slotList"></div>
+          <div class="hint" style="margin-top:6px;">
+            ZIP（<code>character.json</code> + <code>parts/*</code>）から一括読み込みできます。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 中央ビューポート -->
+    <div class="viewport-wrap">
+      <div class="viewport-toolbar">
+        <div class="header-group">
+          <button id="toolSelectBtn" class="active">ボーン操作</button>
+          <button id="toolMeshBtn">メッシュ頂点（4x4）</button>
+          <label class="inline"><input type="checkbox" id="onionSkinChk" checked /> オニオンスキン</label>
+          <label class="inline"><input type="checkbox" id="showBonesChk" checked /> ボーン表示</label>
+          <label class="inline"><input type="checkbox" id="showBoxesChk" checked /> 判定表示</label>
+        </div>
+        <div class="header-group">
+          <button id="flipFacingBtn">向き反転 (L/R)</button>
+          <button id="resetViewBtn">視点リセット</button>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="stageCanvas"></canvas>
+      </div>
+    </div>
+
+    <!-- 右ペイン: インスペクター -->
+    <div class="pane">
+      <div class="pane-header">
+        <span>インスペクター</span>
+        <span class="badge" id="frameInfoBadge">Frame 0 / 0</span>
+      </div>
+      <div class="pane-body" id="inspectorBody"></div>
+    </div>
+  </div>
+
+  <!-- 下部タイムライン -->
+  <div class="timeline-pane">
+    <div class="timeline-controls">
+      <div class="header-group">
+        <button id="playBtn" class="primary">▶ 再生</button>
+        <button id="stopBtn">■ 停止</button>
+        <button id="prevFrameBtn">◀ -1F</button>
+        <button id="nextFrameBtn">+1F ▶</button>
+        <label class="inline"><input type="checkbox" id="loopChk" checked /> ループ</label>
+        <label class="inline">FPS:
+          <input type="number" id="fpsInput" min="1" max="120" value="60" style="width:54px" />
+        </label>
+        <label class="inline">総尺(F):
+          <input type="number" id="durationInput" min="1" max="600" value="42" style="width:60px" />
+        </label>
+        <span class="badge" id="playbackStateBadge">停止 (0Fから再生)</span>
+      </div>
+      <div class="header-group">
+        <button id="setKeyBtn">+ 現在フレームにキー打刻</button>
+        <button id="delKeyBtn" class="danger">選択キー削除</button>
+        <span class="hint">トラッククリックで移動 / メッシュモードは頂点ドラッグで打刻</span>
+      </div>
+    </div>
+    <div class="timeline-body" id="timelineBody">
+      <div class="phases-bar" id="phasesBar"></div>
+      <div id="tracksContainer"></div>
+      <div class="playhead-line" id="playheadLine"></div>
+    </div>
+  </div>
+</div>
+
+<!-- エクスポート / インポート ダイアログ -->
+<dialog id="ioDialog">
+  <div class="modal-head">
+    <span id="ioDialogTitle">JSON エクスポート / インポート</span>
+    <button id="closeIoDialogBtn">✕</button>
+  </div>
+  <div class="modal-body">
+    <div id="ioExtraArea" class="row-2" style="display:none">
+      <label class="field-label">組み込みAI向けモーション要約（コピー用）
+        <textarea id="summaryArea" class="code-area" style="height:120px" readonly></textarea>
+      </label>
+      <label class="field-label">出力JSON（ゲーム側・外部AI連携用）
+        <textarea id="jsonExportArea" class="code-area" style="height:120px" readonly></textarea>
+      </label>
+    </div>
+    <label class="field-label" id="ioSingleLabel">JSONデータ
+      <textarea id="ioTextarea" class="code-area"></textarea>
+    </label>
+    <div class="header-group" style="justify-content:flex-end">
+      <button id="copySummaryBtn" style="display:none">要約をコピー</button>
+      <button id="copyJsonBtn" style="display:none">JSONをコピー</button>
+      <button id="downloadJsonBtn" style="display:none" class="primary">JSONダウンロード</button>
+      <button id="applyImportBtn" style="display:none" class="primary">JSONを反映</button>
+    </div>
+  </div>
+</dialog>
+
+<script type="module">
+const PX_PER_FRAME = 14;
+const EASINGS = ["linear", "stepped", "cubic-in", "cubic-out", "cubic-in-out"];
+
+/* ============================================================================
+ * 依存なしの軽量ZIPパーサー（Store: 0 / Deflate: 8 対応）
+ * ============================================================================ */
+function findEndOfCentralDirectory(bytes) {
+  const sig = 0x06054b50;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minPos = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= minPos; i--) {
+    if (view.getUint32(i, true) === sig) return i;
+  }
+  return -1;
+}
+
+async function inflateRawBytes(compressed) {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("このブラウザは Deflate 解凍（DecompressionStream）に未対応です。無圧縮（Store）ZIPをお試しください。");
+  }
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(compressed);
+  writer.close();
+  const outBuf = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(outBuf);
+}
+
+async function extractZipArchive(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const eocdOffset = findEndOfCentralDirectory(bytes);
+  if (eocdOffset < 0) {
+    throw new Error("ZIPファイルの終端レコード（EOCD）が見つかりません。");
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const decoder = new TextDecoder("utf-8");
+  const entries = new Map();
+
+  for (let i = 0; i < totalEntries; i++) {
+    const sig = view.getUint32(cdOffset, true);
+    if (sig !== 0x02014b50) break;
+
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+
+    const rawName = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    const normName = rawName.replace(/^\.?\//, "").replace(/\\/g, "/");
+
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+
+    if (normName.endsWith("/")) continue;
+
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) continue;
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const compData = bytes.subarray(dataStart, dataStart + compSize);
+
+    let fileBytes;
+    if (method === 0) {
+      fileBytes = new Uint8Array(compData);
+    } else if (method === 8) {
+      fileBytes = await inflateRawBytes(compData);
+    } else {
+      throw new Error(`未対応のZIP圧縮方式です（method=${method}, file=${normName}）`);
+    }
+
+    entries.set(normName, fileBytes);
+  }
+
+  return entries;
+}
+
+function guessMimeType(filename) {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return "application/octet-stream";
+}
+
+function findEntryByPath(entries, targetPath) {
+  if (!targetPath) return null;
+  const clean = String(targetPath).replace(/^\.?\//, "").replace(/\\/g, "/");
+  if (entries.has(clean)) return { path: clean, bytes: entries.get(clean) };
+  if (entries.has(`parts/${clean}`)) return { path: `parts/${clean}`, bytes: entries.get(`parts/${clean}`) };
+  const baseName = clean.split("/").pop();
+  for (const [k, v] of entries.entries()) {
+    if (k.split("/").pop() === baseName) {
+      return { path: k, bytes: v };
+    }
+  }
+  return null;
+}
+
+/* ============================================================================
+ * 補間・メッシュ計算
+ * ============================================================================ */
+function applyEase(t, ease = "linear") {
+  const clamped = Math.max(0, Math.min(1, t));
+  switch (ease) {
+    case "stepped": return clamped >= 1 ? 1 : 0;
+    case "cubic-in": return clamped ** 3;
+    case "cubic-out": return 1 - (1 - clamped) ** 3;
+    case "cubic-in-out":
+      return clamped < 0.5
+        ? 4 * clamped ** 3
+        : 1 - ((-2 * clamped + 2) ** 3) / 2;
+    default:
+      return clamped;
+  }
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function sampleTrack(keys, frame, defaultObj, numericFields) {
+  if (!keys || keys.length === 0) return { ...defaultObj };
+  const sorted = [...keys].sort((a, b) => a.frame - b.frame);
+  if (frame <= sorted[0].frame) return { ...defaultObj, ...sorted[0] };
+  const last = sorted[sorted.length - 1];
+  if (frame >= last.frame) return { ...defaultObj, ...last };
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const k0 = sorted[i];
+    const k1 = sorted[i + 1];
+    if (frame >= k0.frame && frame <= k1.frame) {
+      const span = Math.max(1, k1.frame - k0.frame);
+      const t = applyEase((frame - k0.frame) / span, k0.ease || "linear");
+      const out = { ...defaultObj, ...k0 };
+      for (const f of numericFields) {
+        const v0 = k0[f] ?? defaultObj[f] ?? 0;
+        const v1 = k1[f] ?? defaultObj[f] ?? 0;
+        out[f] = lerp(v0, v1, t);
+      }
+      return out;
+    }
+  }
+  return { ...defaultObj };
+}
+
+function createDefaultMeshOffsets(cols = 4, rows = 4) {
+  const arr = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      arr.push({ c, r, dx: 0, dy: 0 });
+    }
+  }
+  return arr;
+}
+
+function sampleMeshTrack(keys, frame, cols = 4, rows = 4) {
+  const base = createDefaultMeshOffsets(cols, rows);
+  if (!keys || keys.length === 0) return base;
+  const sorted = [...keys].sort((a, b) => a.frame - b.frame);
+  const mapByFrame = (k) => {
+    const m = new Map();
+    for (const v of k.offsets || []) m.set(`${v.c}_${v.r}`, v);
+    return base.map((b) => {
+      const hit = m.get(`${b.c}_${b.r}`);
+      return { ...b, dx: hit ? hit.dx : 0, dy: hit ? hit.dy : 0 };
+    });
+  };
+  if (frame <= sorted[0].frame) return mapByFrame(sorted[0]);
+  const last = sorted[sorted.length - 1];
+  if (frame >= last.frame) return mapByFrame(last);
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const k0 = sorted[i];
+    const k1 = sorted[i + 1];
+    if (frame >= k0.frame && frame <= k1.frame) {
+      const t = applyEase((frame - k0.frame) / Math.max(1, k1.frame - k0.frame), k0.ease || "linear");
+      const a = mapByFrame(k0);
+      const b = mapByFrame(k1);
+      return a.map((pt, idx) => ({
+        c: pt.c,
+        r: pt.r,
+        dx: lerp(pt.dx, b[idx].dx, t),
+        dy: lerp(pt.dy, b[idx].dy, t),
+      }));
+    }
+  }
+  return base;
+}
+
+function createInitialCharacters() {
+  return [
+    {
+      id: "enemy_wolf_knight",
+      name: "狼騎士（デフォルトサンプル）",
+      archetypeHint: "humanoid",
+      notes: "メッシュ頂点（4x4）モードでキャンバス上の頂点を直接ドラッグしてキーを打刻できます。",
+      fps: 60,
+      facing: "right",
+      parts: {
+        body: { id: "body", name: "胴体", file: "parts/body.svg", kind: "rect", w: 68, h: 90, color: "#5b7cfa", pivotX: 0.5, pivotY: 0.85, meshCols: 4, meshRows: 4 },
+        head: { id: "head", name: "狼頭", file: "parts/head.svg", kind: "head", w: 56, h: 52, color: "#748ffc", pivotX: 0.45, pivotY: 0.75, meshCols: 4, meshRows: 4 },
+        arm_f: { id: "arm_f", name: "前腕", file: "parts/arm_f.svg", kind: "limb", w: 26, h: 62, color: "#4c6ef5", pivotX: 0.5, pivotY: 0.15, meshCols: 4, meshRows: 4 },
+        sword: { id: "sword", name: "大剣", file: "parts/sword.svg", kind: "blade", w: 22, h: 115, color: "#cbd5e1", pivotX: 0.5, pivotY: 0.9, meshCols: 4, meshRows: 4 },
+      },
+      bones: [
+        { id: "root", role: "root", parentId: null, length: 0, notes: "足元基準", bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 } },
+        { id: "pelvis", role: "pelvis", parentId: "root", length: 42, notes: "腰・重心", bindPose: { x: 0, y: 55, rot: 0, sx: 1, sy: 1 } },
+        { id: "chest", role: "chest", parentId: "pelvis", length: 50, notes: "胸・上体", bindPose: { x: 4, y: 38, rot: 0, sx: 1, sy: 1 } },
+        { id: "head", role: "head", parentId: "chest", length: 30, notes: "頭部", bindPose: { x: 8, y: 48, rot: 0, sx: 1, sy: 1 } },
+        { id: "arm_front", role: "limb_front", parentId: "chest", length: 56, notes: "剣を持つ前腕", bindPose: { x: 10, y: 40, rot: -20, sx: 1, sy: 1 } },
+        { id: "weapon", role: "weapon", parentId: "arm_front", length: 105, notes: "武器", bindPose: { x: 0, y: 52, rot: -35, sx: 1, sy: 1 } },
+      ],
+      slots: [
+        { id: "slot_body", boneId: "pelvis", partId: "body", zOrder: 10, visible: true },
+        { id: "slot_head", boneId: "head", partId: "head", zOrder: 20, visible: true },
+        { id: "slot_arm_f", boneId: "arm_front", partId: "arm_f", zOrder: 25, visible: true },
+        { id: "slot_sword", boneId: "weapon", partId: "sword", zOrder: 30, visible: true },
+      ],
+      animations: {
+        slash_attack: {
+          durationFrames: 42,
+          loop: false,
+          phases: [
+            { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 14, color: "#7c3aed" },
+            { name: "active", label: "発生", startFrame: 15, endFrame: 22, color: "#dc2626" },
+            { name: "recovery", label: "硬直", startFrame: 23, endFrame: 42, color: "#2563eb" },
+          ],
+          boneTracks: {
+            pelvis: [
+              { frame: 0, x: 0, y: 55, rot: 0, sx: 1, sy: 1, ease: "cubic-out" },
+              { frame: 14, x: -16, y: 48, rot: 12, sx: 1, sy: 0.94, ease: "stepped" },
+              { frame: 16, x: 34, y: 52, rot: -14, sx: 1.06, sy: 0.96, ease: "cubic-out" },
+              { frame: 42, x: 0, y: 55, rot: 0, sx: 1, sy: 1, ease: "linear" },
+            ],
+            arm_front: [
+              { frame: 0, x: 10, y: 40, rot: -20, sx: 1, sy: 1, ease: "cubic-in-out" },
+              { frame: 14, x: 10, y: 40, rot: 115, sx: 1, sy: 1, ease: "stepped" },
+              { frame: 16, x: 10, y: 40, rot: -75, sx: 1, sy: 1, ease: "cubic-out" },
+              { frame: 42, x: 10, y: 40, rot: -20, sx: 1, sy: 1, ease: "linear" },
+            ],
+            weapon: [
+              { frame: 0, x: 0, y: 52, rot: -35, sx: 1, sy: 1, ease: "cubic-in-out" },
+              { frame: 14, x: 0, y: 52, rot: 25, sx: 1, sy: 1, ease: "stepped" },
+              { frame: 16, x: 0, y: 52, rot: -65, sx: 1.15, sy: 1.15, ease: "cubic-out" },
+              { frame: 42, x: 0, y: 52, rot: -35, sx: 1, sy: 1, ease: "linear" },
+            ],
+          },
+          meshTracks: {
+            slot_body: [
+              { frame: 0, ease: "cubic-in", offsets: [] },
+              { frame: 14, ease: "stepped", offsets: [{ c: 2, r: 0, dx: -10, dy: -6 }, { c: 3, r: 0, dx: -10, dy: -6 }] },
+              { frame: 16, ease: "cubic-out", offsets: [{ c: 2, r: 3, dx: 14, dy: -4 }, { c: 3, r: 3, dx: 14, dy: -4 }] },
+              { frame: 42, ease: "linear", offsets: [] },
+            ],
+          },
+          slotOrderTracks: {},
+          boxes: [
+            {
+              id: "hurt_body",
+              type: "hurtbox",
+              boneId: "pelvis",
+              keys: [{ frame: 0, active: true, x: 0, y: 20, w: 64, h: 110 }],
+            },
+            {
+              id: "hit_slash",
+              type: "hitbox",
+              boneId: "weapon",
+              payload: { damage: 25, knockbackX: 260, knockbackY: 110, hitstopFrames: 4 },
+              keys: [
+                { frame: 0, active: false, x: 0, y: 55, w: 36, h: 110 },
+                { frame: 15, active: true, x: 0, y: 55, w: 38, h: 115 },
+                { frame: 23, active: false, x: 0, y: 55, w: 36, h: 110 },
+              ],
+            },
+          ],
+          events: [
+            { frame: 14, name: "play_se", params: { cue: "se_slash_windup" } },
+            { frame: 15, name: "spawn_vfx", params: { vfx: "slash_arc", attach: "weapon" } },
+          ],
+        },
+      },
+    },
+  ];
+}
+
+const STORAGE_KEY = "motion_editor_mesh_drag_v1";
+
+function loadInitialState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.characters) && parsed.characters.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {}
+  return {
+    characters: createInitialCharacters(),
+    activeCharId: "enemy_wolf_knight",
+    activeAnimName: "slash_attack",
+  };
+}
+
+const persisted = loadInitialState();
+
+const state = {
+  characters: persisted.characters,
+  activeCharId: persisted.activeCharId,
+  activeAnimName: persisted.activeAnimName,
+  frame: 0,
+  playing: false,
+  stopped: true,
+  selectedBoneId: "arm_front",
+  selectedSlotId: "slot_body",
+  selectedTrackKey: null,
+  toolMode: "bone", // 'bone' | 'mesh'
+  selectedMeshVertex: { c: 3, r: 0 },
+  onionSkin: true,
+  showBones: true,
+  showBoxes: true,
+  pan: { x: 0, y: 0 },
+  zoom: 1.15,
+  loadedImages: {},
+};
+
+let lastTick = performance.now();
+let accMs = 0;
+
+function getImageKey(charId, partId) {
+  return `${charId}:${partId}`;
+}
+
+function getChar() {
+  return state.characters.find((c) => c.id === state.activeCharId) || state.characters[0];
+}
+function getAnim(ch = getChar()) {
+  const names = Object.keys(ch.animations || {});
+  if (!ch.animations[state.activeAnimName] && names.length > 0) {
+    state.activeAnimName = names[0];
+  }
+  return ch.animations[state.activeAnimName];
+}
+
+/* ============================================================================
+ * ZIP 一括インポート処理（character.json + parts/*）
+ * ============================================================================ */
+async function importCharacterZip(file) {
+  const buf = await file.arrayBuffer();
+  const entries = await extractZipArchive(buf);
+
+  let jsonEntry = entries.get("character.json");
+  if (!jsonEntry) {
+    for (const [k, v] of entries.entries()) {
+      if (k.endsWith("/character.json") || k.endsWith(".json")) {
+        jsonEntry = v;
+        break;
+      }
+    }
+  }
+  if (!jsonEntry) {
+    throw new Error("ZIP内に character.json が見つかりません。");
+  }
+
+  const parsed = JSON.parse(new TextDecoder("utf-8").decode(jsonEntry));
+  const ch = parsed.character || parsed;
+  if (!ch || !ch.bones || !ch.slots || !ch.animations) {
+    throw new Error("character.json に bones / slots / animations が必要です。");
+  }
+
+  ch.id = ch.id || `char_${Date.now().toString().slice(-4)}`;
+  ch.name = ch.name || ch.id;
+  ch.parts = ch.parts || {};
+  ch.fps = ch.fps || 60;
+  ch.facing = ch.facing || "right";
+
+  const imagePromises = [];
+  let loadedCount = 0;
+
+  for (const [partId, part] of Object.entries(ch.parts)) {
+    part.id = part.id || partId;
+    const candidatePath = part.file || part.src || `parts/${partId}.svg`;
+    const found = findEntryByPath(entries, candidatePath);
+    if (!found) continue;
+
+    const mime = guessMimeType(found.path);
+    const blob = new Blob([found.bytes], { type: mime });
+    const url = URL.createObjectURL(blob);
+
+    imagePromises.push(
+      new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          state.loadedImages[getImageKey(ch.id, part.id)] = img;
+          if (!part.w && img.naturalWidth) part.w = Math.min(200, img.naturalWidth);
+          if (!part.h && img.naturalHeight) part.h = Math.min(200, img.naturalHeight);
+          loadedCount += 1;
+          resolve();
+        };
+        img.onerror = () => resolve();
+        img.src = url;
+      })
+    );
+  }
+
+  await Promise.all(imagePromises);
+
+  const existingIdx = state.characters.findIndex((x) => x.id === ch.id);
+  if (existingIdx >= 0) {
+    state.characters[existingIdx] = ch;
+  } else {
+    state.characters.push(ch);
+  }
+
+  state.activeCharId = ch.id;
+  const animNames = Object.keys(ch.animations);
+  state.activeAnimName = parsed.animationName && ch.animations[parsed.animationName]
+    ? parsed.animationName
+    : animNames[0];
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  state.selectedBoneId = ch.bones[1]?.id || ch.bones[0]?.id || null;
+  state.selectedSlotId = ch.slots[0]?.id || null;
+
+  renderAll();
+  alert(`ZIPインポート完了: ${ch.name}（画像パーツ ${loadedCount} 件読込 / アニメ ${animNames.length} 件）`);
+}
+
+function computeWorldBones(ch, anim, frame) {
+  const world = new Map();
+  const dir = ch.facing === "left" ? -1 : 1;
+  const boneMap = new Map(ch.bones.map((b) => [b.id, b]));
+
+  const visit = (bone) => {
+    if (world.has(bone.id)) return world.get(bone.id);
+    const bp = bone.bindPose || { x: 0, y: 0, rot: 0, sx: 1, sy: 1 };
+    const track = anim.boneTracks?.[bone.id] || [];
+    const sampled = sampleTrack(track, frame, bp, ["x", "y", "rot", "sx", "sy"]);
+
+    let px = 0, py = 0, pRot = 0, pSx = 1, pSy = 1;
+    if (bone.parentId && boneMap.has(bone.parentId)) {
+      const parent = visit(boneMap.get(bone.parentId));
+      px = parent.x;
+      py = parent.y;
+      pRot = parent.rot;
+      pSx = parent.sx;
+      pSy = parent.sy;
+    }
+
+    const rad = (pRot * Math.PI) / 180;
+    const lx = sampled.x * pSx;
+    const ly = sampled.y * pSy;
+    const wx = px + lx * Math.cos(rad) - ly * Math.sin(rad);
+    const wy = py + lx * Math.sin(rad) + ly * Math.cos(rad);
+    const wRot = pRot + sampled.rot;
+    const wSx = pSx * sampled.sx;
+    const wSy = pSy * sampled.sy;
+
+    const info = { bone, x: wx, y: wy, rot: wRot, sx: wSx, sy: wSy, local: sampled };
+    world.set(bone.id, info);
+    return info;
+  };
+
+  for (const b of ch.bones) visit(b);
+  return { world, dir };
+}
+
+function evalBoxesAtFrame(anim, frame) {
+  const activeBoxes = [];
+  for (const box of anim.boxes || []) {
+    const keys = [...(box.keys || [])].sort((a, b) => a.frame - b.frame);
+    let cur = null;
+    for (const k of keys) {
+      if (k.frame <= frame) cur = k;
+    }
+    if (cur && cur.active) {
+      activeBoxes.push({ ...box, current: cur });
+    }
+  }
+  return activeBoxes;
+}
+
+function evalEventsAtFrame(anim, frame) {
+  return (anim.events || []).filter((e) => Number(e.frame) === Math.floor(frame));
+}
+
+/* ============================================================================
+ * スロットローカル座標変換＆4x4メッシュ頂点ヘルパー
+ * ============================================================================ */
+function getSlotTransformInfo(ch, anim, frame, slot) {
+  const part = ch.parts[slot.partId];
+  const { world, dir } = computeWorldBones(ch, anim, frame);
+  const wb = world.get(slot.boneId);
+  if (!part || !wb) return null;
+
+  const rect = stageCanvas.parentElement.getBoundingClientRect();
+  const originX = rect.width * 0.5 + state.pan.x;
+  const originY = rect.height * 0.72 + state.pan.y;
+
+  const tx = originX + wb.x * dir * state.zoom;
+  const ty = originY - wb.y * state.zoom;
+  const angleRad = (-wb.rot * dir * Math.PI) / 180;
+  const scaleX = wb.sx * dir * state.zoom;
+  const scaleY = wb.sy * state.zoom;
+
+  const w = part.w || 60;
+  const h = part.h || 80;
+  const px = (part.pivotX ?? 0.5) * w;
+  const py = (part.pivotY ?? 0.5) * h;
+  const cols = part.meshCols || 4;
+  const rows = part.meshRows || 4;
+
+  const localToScreen = (lx, ly) => {
+    const sxLocal = lx * scaleX;
+    const syLocal = ly * scaleY;
+    const cos = Math.cos(angleRad);
+    const sin = Math.sin(angleRad);
+    return {
+      x: tx + sxLocal * cos - syLocal * sin,
+      y: ty + sxLocal * sin + syLocal * cos,
+    };
+  };
+
+  const screenToLocal = (pxScreen, pyScreen) => {
+    const dx0 = pxScreen - tx;
+    const dy0 = pyScreen - ty;
+    // 逆回転
+    const cos = Math.cos(-angleRad);
+    const sin = Math.sin(-angleRad);
+    const rx = dx0 * cos - dy0 * sin;
+    const ry = dx0 * sin + dy0 * cos;
+    // 逆スケール
+    const safeSx = Math.abs(scaleX) < 1e-4 ? (scaleX < 0 ? -1e-4 : 1e-4) : scaleX;
+    const safeSy = Math.abs(scaleY) < 1e-4 ? (scaleY < 0 ? -1e-4 : 1e-4) : scaleY;
+    return {
+      x: rx / safeSx,
+      y: ry / safeSy,
+    };
+  };
+
+  const getBaseLocal = (col, row) => ({
+    x: (col / (cols - 1)) * w - px,
+    y: (row / (rows - 1)) * h - py,
+  });
+
+  return { part, wb, dir, w, h, px, py, cols, rows, localToScreen, screenToLocal, getBaseLocal };
+}
+
+// DOM refs
+const characterSelect = document.getElementById("characterSelect");
+const animationSelect = document.getElementById("animationSelect");
+const charArchetypeBadge = document.getElementById("charArchetypeBadge");
+const boneListEl = document.getElementById("boneList");
+const slotListEl = document.getElementById("slotList");
+const inspectorBody = document.getElementById("inspectorBody");
+const frameInfoBadge = document.getElementById("frameInfoBadge");
+const playbackStateBadge = document.getElementById("playbackStateBadge");
+const phasesBar = document.getElementById("phasesBar");
+const tracksContainer = document.getElementById("tracksContainer");
+const playheadLine = document.getElementById("playheadLine");
+const playBtn = document.getElementById("playBtn");
+const stopBtn = document.getElementById("stopBtn");
+const prevFrameBtn = document.getElementById("prevFrameBtn");
+const nextFrameBtn = document.getElementById("nextFrameBtn");
+const loopChk = document.getElementById("loopChk");
+const fpsInput = document.getElementById("fpsInput");
+const durationInput = document.getElementById("durationInput");
+const stageCanvas = document.getElementById("stageCanvas");
+const ctx = stageCanvas.getContext("2d");
+
+function syncPlaybackUI() {
+  if (state.playing) {
+    playBtn.textContent = "❚❚ 一時停止";
+    playbackStateBadge.textContent = "再生中";
+  } else {
+    playBtn.textContent = "▶ 再生";
+    playbackStateBadge.textContent = state.stopped
+      ? "停止 (0Fから再生)"
+      : `一時停止 (${state.frame}Fから再開)`;
+  }
+}
+
+function setPausedAtFrame(nextFrame) {
+  const anim = getAnim();
+  const dur = Math.max(1, Number(anim?.durationFrames) || 42);
+  state.playing = false;
+  state.stopped = false;
+  state.frame = Math.max(0, Math.min(dur, nextFrame));
+  accMs = 0;
+  syncPlaybackUI();
+}
+
+function syncSelectors() {
+  const ch = getChar();
+  characterSelect.innerHTML = state.characters
+    .map((c) => `<option value="${c.id}" ${c.id === ch.id ? "selected" : ""}>${c.name}</option>`)
+    .join("");
+  charArchetypeBadge.textContent = ch.archetypeHint || "custom";
+
+  const animNames = Object.keys(ch.animations || {});
+  const anim = getAnim(ch);
+  animationSelect.innerHTML = animNames
+    .map((name) => `<option value="${name}" ${anim && name === state.activeAnimName ? "selected" : ""}>${name}</option>`)
+    .join("");
+
+  if (anim) {
+    fpsInput.value = ch.fps || 60;
+    durationInput.value = anim.durationFrames || 42;
+    loopChk.checked = anim.loop !== false;
+  }
+  syncPlaybackUI();
+}
+
+function renderLists() {
+  const ch = getChar();
+  boneListEl.innerHTML = ch.bones
+    .map((b) => {
+      const sel = b.id === state.selectedBoneId ? "selected" : "";
+      return `<div class="list-item ${sel}" data-bone-id="${b.id}">
+        <span><b>${b.id}</b> <span class="badge">${b.role || "-"}</span></span>
+      </div>`;
+    })
+    .join("");
+
+  boneListEl.querySelectorAll("[data-bone-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.selectedBoneId = el.dataset.boneId;
+      renderAll();
+    });
+  });
+
+  const sortedSlots = [...ch.slots].sort((a, b) => a.zOrder - b.zOrder);
+  slotListEl.innerHTML = sortedSlots
+    .map((s) => {
+      const part = ch.parts[s.partId];
+      const sel = s.id === state.selectedSlotId ? "selected" : "";
+      const hasImg = !!state.loadedImages[getImageKey(ch.id, s.partId)];
+      return `<div class="list-item ${sel}" data-slot-id="${s.id}">
+        <span><b>${part ? part.name : s.partId}</b> <span class="badge">z:${s.zOrder}</span></span>
+        <span class="badge">${hasImg ? "IMG" : s.boneId}</span>
+      </div>`;
+    })
+    .join("");
+
+  slotListEl.querySelectorAll("[data-slot-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.selectedSlotId = el.dataset.slotId;
+      const slot = ch.slots.find((x) => x.id === state.selectedSlotId);
+      if (slot) state.selectedBoneId = slot.boneId;
+      renderAll();
+    });
+  });
+}
+
+function renderInspector() {
+  const ch = getChar();
+  const anim = getAnim(ch);
+  if (!anim) {
+    inspectorBody.innerHTML = `<div class="hint">アニメーションがありません。</div>`;
+    return;
+  }
+
+  const bone = ch.bones.find((b) => b.id === state.selectedBoneId) || ch.bones[0];
+  const { world } = computeWorldBones(ch, anim, state.frame);
+  const wBone = bone ? world.get(bone.id) : null;
+  const slot = ch.slots.find((s) => s.id === state.selectedSlotId) || ch.slots[0];
+  const part = slot ? ch.parts[slot.partId] : null;
+  const meshOffsets = slot ? sampleMeshTrack(anim.meshTracks?.[slot.id], state.frame, part?.meshCols || 4, part?.meshRows || 4) : [];
+  const curMeshPt = meshOffsets.find((m) => m.c === state.selectedMeshVertex.c && m.r === state.selectedMeshVertex.r) || { dx: 0, dy: 0 };
+
+  const activeBoxes = evalBoxesAtFrame(anim, state.frame);
+  const firedEvents = evalEventsAtFrame(anim, state.frame);
+
+  inspectorBody.innerHTML = `
+    <div class="section">
+      <div class="section-title"><span>選択ボーン (${bone ? bone.id : "-"}) @ F${state.frame}</span></div>
+      ${bone && wBone ? `
+        <div class="row-2">
+          <label class="field-label">Role（自由文字列）
+            <input type="text" id="boneRoleInput" value="${bone.role || ""}" />
+          </label>
+          <label class="field-label">親ボーン
+            <select id="boneParentSelect">
+              <option value="">(なし / root)</option>
+              ${ch.bones.filter((x) => x.id !== bone.id).map((x) => `<option value="${x.id}" ${bone.parentId === x.id ? "selected" : ""}>${x.id}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div class="row-3">
+          <label class="field-label">X <input type="number" step="1" id="keyXInput" value="${Math.round(wBone.local.x)}" /></label>
+          <label class="field-label">Y <input type="number" step="1" id="keyYInput" value="${Math.round(wBone.local.y)}" /></label>
+          <label class="field-label">Rot(deg) <input type="number" step="1" id="keyRotInput" value="${Math.round(wBone.local.rot)}" /></label>
+        </div>
+        <div class="row-3">
+          <label class="field-label">Scale X <input type="number" step="0.05" id="keySxInput" value="${Number(wBone.local.sx ?? 1).toFixed(2)}" /></label>
+          <label class="field-label">Scale Y <input type="number" step="0.05" id="keySyInput" value="${Number(wBone.local.sy ?? 1).toFixed(2)}" /></label>
+          <label class="field-label">Ease
+            <select id="keyEaseSelect">
+              ${EASINGS.map((e) => `<option value="${e}" ${(wBone.local.ease || "linear") === e ? "selected" : ""}>${e}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div class="header-group">
+          <button id="applyBoneKeyBtn" class="primary">このフレームに反映</button>
+          ${bone.id !== "root" ? `<button id="delBoneBtn" class="danger">ボーン削除</button>` : ""}
+        </div>
+      ` : ""}
+    </div>
+
+    <div class="section">
+      <div class="section-title"><span>スロット＆4x4格子メッシュ</span></div>
+      ${slot ? `
+        <div class="row-2">
+          <label class="field-label">割り当てボーン
+            <select id="slotBoneSelect">
+              ${ch.bones.map((b) => `<option value="${b.id}" ${slot.boneId === b.id ? "selected" : ""}>${b.id}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field-label">zOrder（前後順）
+            <input type="number" step="1" id="slotZInput" value="${slot.zOrder}" />
+          </label>
+        </div>
+        <div class="row-3">
+          <label class="field-label">頂点 Col (0-3)
+            <input type="number" min="0" max="3" id="meshColInput" value="${state.selectedMeshVertex.c}" />
+          </label>
+          <label class="field-label">頂点 Row (0-3)
+            <input type="number" min="0" max="3" id="meshRowInput" value="${state.selectedMeshVertex.r}" />
+          </label>
+          <label class="field-label">表示
+            <button id="toggleSlotVisBtn">${slot.visible !== false ? "表示中" : "非表示"}</button>
+          </label>
+        </div>
+        <div class="row-2">
+          <label class="field-label">頂点 dx <input type="number" step="1" id="meshDxInput" value="${Math.round(curMeshPt.dx)}" /></label>
+          <label class="field-label">頂点 dy <input type="number" step="1" id="meshDyInput" value="${Math.round(curMeshPt.dy)}" /></label>
+        </div>
+        <div class="header-group">
+          <button id="applyMeshKeyBtn" class="primary">メッシュキー打刻</button>
+          <button id="delSlotBtn" class="danger">スロット削除</button>
+        </div>
+      ` : ""}
+    </div>
+
+    <div class="section">
+      <div class="section-title">
+        <span>当たり判定・イベント</span>
+        <span>
+          <button id="addHitboxBtn">+ Hit</button>
+          <button id="addEventBtn">+ Ev</button>
+        </span>
+      </div>
+      <div class="hint" style="margin-bottom:6px;">
+        現在フレーム有効判定: <b>${activeBoxes.length}</b> 件 / 発火イベント: <b>${firedEvents.length}</b> 件
+        ${firedEvents.map((ev) => `<span class="badge">${ev.name}</span>`).join(" ")}
+      </div>
+      ${(anim.boxes || []).map((b, idx) => {
+        const k = [...(b.keys || [])].sort((a, c) => a.frame - c.frame).slice().reverse().find((x) => x.frame <= state.frame) || b.keys?.[0] || { active: false, x: 0, y: 0, w: 40, h: 40 };
+        return `<div class="list-item" style="flex-direction:column;align-items:stretch;background:var(--panel-2)" data-box-idx="${idx}">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span><b>${b.id}</b> <span class="badge">${b.type}</span></span>
+            <label class="inline"><input type="checkbox" class="box-active-chk" data-box-idx="${idx}" ${k.active ? "checked" : ""} /> 有効</label>
+          </div>
+          <div class="row-3" style="margin-top:4px;margin-bottom:0">
+            <label class="field-label">X <input type="number" class="box-x" data-box-idx="${idx}" value="${Math.round(k.x ?? 0)}" /></label>
+            <label class="field-label">Y <input type="number" class="box-y" data-box-idx="${idx}" value="${Math.round(k.y ?? 0)}" /></label>
+            <label class="field-label">W/H <input type="number" class="box-w" data-box-idx="${idx}" value="${Math.round(k.w ?? 40)}" /></label>
+          </div>
+        </div>`;
+      }).join("")}
+      ${(anim.events || []).map((ev, idx) => `
+        <div class="list-item" style="background:var(--panel-2)">
+          <span><b>F${ev.frame}</b>: ${ev.name}</span>
+          <button class="del-ev-btn danger" data-ev-idx="${idx}">削除</button>
+        </div>
+      `).join("")}
+    </div>
+  `;
+
+  document.getElementById("boneRoleInput")?.addEventListener("change", (e) => {
+    bone.role = e.target.value;
+    renderLists();
+  });
+  document.getElementById("boneParentSelect")?.addEventListener("change", (e) => {
+    bone.parentId = e.target.value || null;
+    renderAll();
+  });
+  document.getElementById("applyBoneKeyBtn")?.addEventListener("click", () => {
+    upsertBoneKeyAtFrame(anim, bone.id, state.frame, {
+      x: Number(document.getElementById("keyXInput").value),
+      y: Number(document.getElementById("keyYInput").value),
+      rot: Number(document.getElementById("keyRotInput").value),
+      sx: Number(document.getElementById("keySxInput").value),
+      sy: Number(document.getElementById("keySyInput").value),
+      ease: document.getElementById("keyEaseSelect").value,
+    });
+    renderAll();
+  });
+  document.getElementById("delBoneBtn")?.addEventListener("click", () => {
+    ch.bones = ch.bones.filter((x) => x.id !== bone.id);
+    for (const b of ch.bones) if (b.parentId === bone.id) b.parentId = "root";
+    state.selectedBoneId = "root";
+    renderAll();
+  });
+
+  if (slot) {
+    document.getElementById("slotBoneSelect")?.addEventListener("change", (e) => {
+      slot.boneId = e.target.value;
+      renderAll();
+    });
+    document.getElementById("slotZInput")?.addEventListener("change", (e) => {
+      slot.zOrder = Number(e.target.value);
+      renderAll();
+    });
+    document.getElementById("toggleSlotVisBtn")?.addEventListener("click", () => {
+      slot.visible = slot.visible === false ? true : false;
+      renderAll();
+    });
+    document.getElementById("meshColInput")?.addEventListener("change", (e) => {
+      state.selectedMeshVertex.c = Math.max(0, Math.min(3, Number(e.target.value)));
+      renderInspector();
+      renderViewport();
+    });
+    document.getElementById("meshRowInput")?.addEventListener("change", (e) => {
+      state.selectedMeshVertex.r = Math.max(0, Math.min(3, Number(e.target.value)));
+      renderInspector();
+      renderViewport();
+    });
+    document.getElementById("applyMeshKeyBtn")?.addEventListener("click", () => {
+      const dx = Number(document.getElementById("meshDxInput").value);
+      const dy = Number(document.getElementById("meshDyInput").value);
+      upsertMeshVertexAtFrame(anim, slot.id, state.frame, state.selectedMeshVertex.c, state.selectedMeshVertex.r, dx, dy);
+      renderAll();
+    });
+    document.getElementById("delSlotBtn")?.addEventListener("click", () => {
+      ch.slots = ch.slots.filter((x) => x.id !== slot.id);
+      state.selectedSlotId = ch.slots[0]?.id || null;
+      renderAll();
+    });
+  }
+
+  document.getElementById("addHitboxBtn")?.addEventListener("click", () => {
+    anim.boxes = anim.boxes || [];
+    anim.boxes.push({
+      id: `hit_${anim.boxes.length + 1}`,
+      type: "hitbox",
+      boneId: bone?.id || "pelvis",
+      payload: { damage: 20, knockbackX: 200, knockbackY: 80, hitstopFrames: 3 },
+      keys: [{ frame: state.frame, active: true, x: 20, y: 30, w: 50, h: 50 }],
+    });
+    renderAll();
+  });
+
+  document.getElementById("addEventBtn")?.addEventListener("click", () => {
+    anim.events = anim.events || [];
+    anim.events.push({ frame: state.frame, name: "spawn_vfx", params: { vfx: "spark" } });
+    renderAll();
+  });
+
+  inspectorBody.querySelectorAll(".box-active-chk").forEach((el) => {
+    el.addEventListener("change", () => {
+      const box = anim.boxes[Number(el.dataset.boxIdx)];
+      upsertBoxKey(box, state.frame, { active: el.checked });
+      renderAll();
+    });
+  });
+  inspectorBody.querySelectorAll(".box-x, .box-y, .box-w").forEach((el) => {
+    el.addEventListener("change", () => {
+      const idx = Number(el.dataset.boxIdx);
+      const box = anim.boxes[idx];
+      const row = el.closest("[data-box-idx]");
+      upsertBoxKey(box, state.frame, {
+        active: true,
+        x: Number(row.querySelector(".box-x").value),
+        y: Number(row.querySelector(".box-y").value),
+        w: Number(row.querySelector(".box-w").value),
+        h: Number(row.querySelector(".box-w").value),
+      });
+      renderAll();
+    });
+  });
+  inspectorBody.querySelectorAll(".del-ev-btn").forEach((el) => {
+    el.addEventListener("click", () => {
+      anim.events.splice(Number(el.dataset.evIdx), 1);
+      renderAll();
+    });
+  });
+}
+
+function upsertBoneKeyAtFrame(anim, boneId, frame, patch) {
+  anim.boneTracks = anim.boneTracks || {};
+  const list = anim.boneTracks[boneId] || [];
+  const existing = list.find((k) => k.frame === frame);
+  if (existing) {
+    Object.assign(existing, patch);
+  } else {
+    list.push({ frame, x: 0, y: 0, rot: 0, sx: 1, sy: 1, ease: "cubic-out", ...patch });
+    list.sort((a, b) => a.frame - b.frame);
+  }
+  anim.boneTracks[boneId] = list;
+}
+
+function upsertMeshVertexAtFrame(anim, slotId, frame, c, r, dx, dy) {
+  anim.meshTracks = anim.meshTracks || {};
+  const list = anim.meshTracks[slotId] || [];
+  let kf = list.find((k) => k.frame === frame);
+  if (!kf) {
+    const current = sampleMeshTrack(list, frame, 4, 4);
+    kf = { frame, ease: "cubic-out", offsets: current };
+    list.push(kf);
+    list.sort((a, b) => a.frame - b.frame);
+  }
+  kf.offsets = kf.offsets || [];
+  const hit = kf.offsets.find((v) => v.c === c && v.r === r);
+  if (hit) {
+    hit.dx = dx;
+    hit.dy = dy;
+  } else {
+    kf.offsets.push({ c, r, dx, dy });
+  }
+  anim.meshTracks[slotId] = list;
+}
+
+function upsertBoxKey(box, frame, patch) {
+  box.keys = box.keys || [];
+  const existing = box.keys.find((k) => k.frame === frame);
+  if (existing) {
+    Object.assign(existing, patch);
+  } else {
+    const prev = [...box.keys].sort((a, b) => a.frame - b.frame).slice().reverse().find((x) => x.frame <= frame) || { active: true, x: 0, y: 0, w: 48, h: 48 };
+    box.keys.push({ ...prev, frame, ...patch });
+    box.keys.sort((a, b) => a.frame - b.frame);
+  }
+}
+
+function renderTimeline() {
+  const ch = getChar();
+  const anim = getAnim(ch);
+  if (!anim) return;
+
+  const dur = Math.max(1, Number(anim.durationFrames) || 42);
+  state.frame = Math.max(0, Math.min(dur, state.frame));
+  frameInfoBadge.textContent = `Frame ${state.frame} / ${dur}`;
+
+  const totalWidthPx = dur * PX_PER_FRAME + 170;
+  phasesBar.style.width = `${totalWidthPx}px`;
+  phasesBar.style.paddingLeft = "170px";
+
+  phasesBar.innerHTML = (anim.phases || [])
+    .map((p) => {
+      const w = Math.max(12, (p.endFrame - p.startFrame) * PX_PER_FRAME);
+      return `<div class="phase-seg" style="width:${w}px;background:${p.color || "#334155"}">${p.label || p.name} (${p.startFrame}-${p.endFrame}F)</div>`;
+    })
+    .join("");
+
+  const rows = [];
+  for (const b of ch.bones) {
+    const keys = anim.boneTracks?.[b.id] || [];
+    rows.push({ kind: "bone", id: b.id, label: `🦴 ${b.id}`, keys, dotClass: "" });
+  }
+  for (const s of ch.slots) {
+    const keys = anim.meshTracks?.[s.id] || [];
+    rows.push({ kind: "mesh", id: s.id, label: `🕸️ mesh:${s.id}`, keys, dotClass: "" });
+  }
+  for (const box of anim.boxes || []) {
+    rows.push({ kind: "box", id: box.id, label: `📦 ${box.id}`, keys: box.keys || [], dotClass: "box-kf" });
+  }
+  for (const ev of anim.events || []) {
+    rows.push({ kind: "event", id: ev.name, label: `⚡ ${ev.name}`, keys: [{ frame: ev.frame }], dotClass: "ev-kf" });
+  }
+
+  tracksContainer.innerHTML = rows
+    .map((r) => {
+      const dots = r.keys
+        .map((k, idx) => {
+          const left = k.frame * PX_PER_FRAME;
+          const isSel =
+            state.selectedTrackKey &&
+            state.selectedTrackKey.kind === r.kind &&
+            state.selectedTrackKey.targetId === r.id &&
+            state.selectedTrackKey.index === idx;
+          return `<div class="kf-dot ${r.dotClass} ${isSel ? "selected" : ""}" style="left:${left}px" data-kind="${r.kind}" data-target="${r.id}" data-idx="${idx}" data-frame="${k.frame}"></div>`;
+        })
+        .join("");
+      return `<div class="track-row" style="width:${totalWidthPx}px">
+        <div class="track-label">${r.label}</div>
+        <div class="track-lane" data-kind="${r.kind}" data-target="${r.id}">${dots}</div>
+      </div>`;
+    })
+    .join("");
+
+  playheadLine.style.left = `${170 + state.frame * PX_PER_FRAME}px`;
+
+  tracksContainer.querySelectorAll(".track-lane").forEach((lane) => {
+    lane.addEventListener("click", (e) => {
+      if (e.target.classList.contains("kf-dot")) return;
+      const rect = lane.getBoundingClientRect();
+      const f = Math.round((e.clientX - rect.left) / PX_PER_FRAME);
+      setPausedAtFrame(f);
+      state.selectedTrackKey = null;
+      if (lane.dataset.kind === "bone") state.selectedBoneId = lane.dataset.target;
+      if (lane.dataset.kind === "mesh") state.selectedSlotId = lane.dataset.target;
+      renderAll();
+    });
+  });
+
+  tracksContainer.querySelectorAll(".kf-dot").forEach((dot) => {
+    dot.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setPausedAtFrame(Number(dot.dataset.frame));
+      state.selectedTrackKey = {
+        kind: dot.dataset.kind,
+        targetId: dot.dataset.target,
+        index: Number(dot.dataset.idx),
+      };
+      if (dot.dataset.kind === "bone") state.selectedBoneId = dot.dataset.target;
+      if (dot.dataset.kind === "mesh") state.selectedSlotId = dot.dataset.target;
+      renderAll();
+    });
+  });
+}
+
+function drawPartWithMesh(c2d, chId, part, slot, meshOffsets, alpha = 1) {
+  const w = part.w || 60;
+  const h = part.h || 80;
+  const px = (part.pivotX ?? 0.5) * w;
+  const py = (part.pivotY ?? 0.5) * h;
+  const cols = part.meshCols || 4;
+  const rows = part.meshRows || 4;
+
+  const getVert = (col, row) => {
+    const hit = meshOffsets.find((v) => v.c === col && v.r === row);
+    const dx = hit ? hit.dx : 0;
+    const dy = hit ? hit.dy : 0;
+    const bx = (col / (cols - 1)) * w - px;
+    const by = (row / (rows - 1)) * h - py;
+    return { x: bx + dx, y: by + dy, u: col / (cols - 1), v: row / (rows - 1) };
+  };
+
+  c2d.save();
+  c2d.globalAlpha = alpha;
+
+  const img = state.loadedImages[getImageKey(chId, part.id)];
+  if (img && img.complete && img.naturalWidth > 0) {
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const p00 = getVert(c, r);
+        const p10 = getVert(c + 1, r);
+        const p01 = getVert(c, r + 1);
+        const p11 = getVert(c + 1, r + 1);
+        drawTexturedTriangle(c2d, img, p00, p10, p11);
+        drawTexturedTriangle(c2d, img, p00, p11, p01);
+      }
+    }
+  } else {
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const p00 = getVert(c, r);
+        const p10 = getVert(c + 1, r);
+        const p11 = getVert(c + 1, r + 1);
+        const p01 = getVert(c, r + 1);
+        c2d.beginPath();
+        c2d.moveTo(p00.x, p00.y);
+        c2d.lineTo(p10.x, p10.y);
+        c2d.lineTo(p11.x, p11.y);
+        c2d.lineTo(p01.x, p01.y);
+        c2d.closePath();
+        c2d.fillStyle = part.color || "#4ea1ff";
+        c2d.fill();
+        c2d.strokeStyle = "rgba(255,255,255,0.16)";
+        c2d.lineWidth = 1;
+        c2d.stroke();
+      }
+    }
+  }
+
+  if (slot.id === state.selectedSlotId && state.toolMode === "mesh") {
+    // 格子線を描画
+    c2d.strokeStyle = "rgba(56, 189, 248, 0.45)";
+    c2d.lineWidth = 1;
+    for (let r = 0; r < rows; r++) {
+      c2d.beginPath();
+      for (let c = 0; c < cols; c++) {
+        const pt = getVert(c, r);
+        if (c === 0) c2d.moveTo(pt.x, pt.y);
+        else c2d.lineTo(pt.x, pt.y);
+      }
+      c2d.stroke();
+    }
+    for (let c = 0; c < cols; c++) {
+      c2d.beginPath();
+      for (let r = 0; r < rows; r++) {
+        const pt = getVert(c, r);
+        if (r === 0) c2d.moveTo(pt.x, pt.y);
+        else c2d.lineTo(pt.x, pt.y);
+      }
+      c2d.stroke();
+    }
+
+    // 頂点ハンドルを描画
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const pt = getVert(c, r);
+        const isSel = c === state.selectedMeshVertex.c && r === state.selectedMeshVertex.r;
+        c2d.beginPath();
+        c2d.arc(pt.x, pt.y, isSel ? 6 : 4, 0, Math.PI * 2);
+        c2d.fillStyle = isSel ? "#fbbf24" : "#38bdf8";
+        c2d.fill();
+        c2d.strokeStyle = "#0b0f17";
+        c2d.lineWidth = 1.5;
+        c2d.stroke();
+      }
+    }
+  }
+
+  c2d.restore();
+}
+
+function drawTexturedTriangle(c2d, img, p0, p1, p2) {
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  const x0 = p0.x, y0 = p0.y, u0 = p0.u * iw, v0 = p0.v * ih;
+  const x1 = p1.x, y1 = p1.y, u1 = p1.u * iw, v1 = p1.v * ih;
+  const x2 = p2.x, y2 = p2.y, u2 = p2.u * iw, v2 = p2.v * ih;
+
+  const denom = u0 * (v1 - v2) + u1 * (v2 - v0) + u2 * (v0 - v1);
+  if (Math.abs(denom) < 1e-5) return;
+
+  const m11 = (x0 * (v1 - v2) + x1 * (v2 - v0) + x2 * (v0 - v1)) / denom;
+  const m12 = (y0 * (v1 - v2) + y1 * (v2 - v0) + y2 * (v0 - v1)) / denom;
+  const m21 = (x0 * (u2 - u1) + x1 * (u0 - u2) + x2 * (u1 - u0)) / denom;
+  const m22 = (y0 * (u2 - u1) + y1 * (u0 - u2) + y2 * (u1 - u0)) / denom;
+  const dx = (x0 * (u1 * v2 - u2 * v1) + x1 * (u2 * v0 - u0 * v2) + x2 * (u0 * v1 - u1 * v0)) / denom;
+  const dy = (y0 * (u1 * v2 - u2 * v1) + y1 * (u2 * v0 - u0 * v2) + y2 * (u0 * v1 - u1 * v0)) / denom;
+
+  c2d.save();
+  c2d.beginPath();
+  c2d.moveTo(x0, y0);
+  c2d.lineTo(x1, y1);
+  c2d.lineTo(x2, y2);
+  c2d.closePath();
+  c2d.clip();
+  c2d.transform(m11, m12, m21, m22, dx, dy);
+  c2d.drawImage(img, 0, 0);
+  c2d.restore();
+}
+
+function renderCharacterPose(c2d, ch, anim, frame, alpha, drawOverlays) {
+  const { world, dir } = computeWorldBones(ch, anim, frame);
+  const toScreen = (wx, wy) => ({ x: wx * dir, y: -wy });
+
+  const slotItems = ch.slots
+    .filter((s) => s.visible !== false)
+    .map((s) => {
+      const orderSample = sampleTrack(anim.slotOrderTracks?.[s.id] || [], frame, { zOrder: s.zOrder }, ["zOrder"]);
+      return { slot: s, zOrder: orderSample.zOrder ?? s.zOrder };
+    })
+    .sort((a, b) => a.zOrder - b.zOrder);
+
+  for (const { slot } of slotItems) {
+    const part = ch.parts[slot.partId];
+    const wb = world.get(slot.boneId);
+    if (!part || !wb) continue;
+    const pos = toScreen(wb.x, wb.y);
+    const meshOffsets = sampleMeshTrack(anim.meshTracks?.[slot.id], frame, part.meshCols || 4, part.meshRows || 4);
+
+    c2d.save();
+    c2d.translate(pos.x, pos.y);
+    c2d.rotate((-wb.rot * dir * Math.PI) / 180);
+    c2d.scale(wb.sx * dir, wb.sy);
+    drawPartWithMesh(c2d, ch.id, part, slot, meshOffsets, alpha);
+    c2d.restore();
+  }
+
+  if (!drawOverlays) return;
+
+  if (state.showBones) {
+    for (const b of ch.bones) {
+      const wb = world.get(b.id);
+      if (!wb) continue;
+      const p1 = toScreen(wb.x, wb.y);
+      if (b.parentId && world.has(b.parentId)) {
+        const wp = world.get(b.parentId);
+        const p0 = toScreen(wp.x, wp.y);
+        c2d.beginPath();
+        c2d.moveTo(p0.x, p0.y);
+        c2d.lineTo(p1.x, p1.y);
+        c2d.strokeStyle = b.id === state.selectedBoneId ? "#fbbf24" : "rgba(148, 163, 184, 0.7)";
+        c2d.lineWidth = b.id === state.selectedBoneId ? 3 : 1.5;
+        c2d.stroke();
+      }
+      c2d.beginPath();
+      c2d.arc(p1.x, p1.y, b.id === state.selectedBoneId ? 6 : 4, 0, Math.PI * 2);
+      c2d.fillStyle = b.id === state.selectedBoneId ? "#fbbf24" : "#38bdf8";
+      c2d.fill();
+    }
+  }
+
+  if (state.showBoxes) {
+    for (const box of evalBoxesAtFrame(anim, frame)) {
+      const wb = world.get(box.boneId) || world.get("root");
+      if (!wb) continue;
+      const p = toScreen(wb.x + (box.current.x || 0), wb.y + (box.current.y || 0));
+      const bw = (box.current.w || 40) * Math.abs(wb.sx || 1);
+      const bh = (box.current.h || 40) * Math.abs(wb.sy || 1);
+      c2d.save();
+      c2d.translate(p.x, p.y);
+      c2d.fillStyle = box.type === "hitbox" ? "rgba(248, 113, 113, 0.28)" : "rgba(52, 211, 153, 0.22)";
+      c2d.strokeStyle = box.type === "hitbox" ? "#f87171" : "#34d399";
+      c2d.lineWidth = 1.5;
+      c2d.fillRect(-bw / 2, -bh / 2, bw, bh);
+      c2d.strokeRect(-bw / 2, -bh / 2, bw, bh);
+      c2d.restore();
+    }
+  }
+}
+
+function renderViewport() {
+  const rect = stageCanvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  stageCanvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  stageCanvas.height = Math.max(1, Math.floor(rect.height * dpr));
+
+  const ch = getChar();
+  const anim = getAnim(ch);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+
+  const originX = rect.width * 0.5 + state.pan.x;
+  const originY = rect.height * 0.72 + state.pan.y;
+
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.lineWidth = 1;
+  for (let gx = -400; gx <= 400; gx += 40) {
+    ctx.beginPath();
+    ctx.moveTo(originX + gx * state.zoom, 0);
+    ctx.lineTo(originX + gx * state.zoom, rect.height);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+  ctx.beginPath();
+  ctx.moveTo(0, originY);
+  ctx.lineTo(rect.width, originY);
+  ctx.stroke();
+
+  if (anim) {
+    ctx.save();
+    ctx.translate(originX, originY);
+    ctx.scale(state.zoom, state.zoom);
+
+    if (state.onionSkin) {
+      if (state.frame - 3 >= 0) renderCharacterPose(ctx, ch, anim, state.frame - 3, 0.16, false);
+      if (state.frame + 3 <= anim.durationFrames) renderCharacterPose(ctx, ch, anim, state.frame + 3, 0.16, false);
+    }
+
+    renderCharacterPose(ctx, ch, anim, state.frame, 1.0, true);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+/* ============================================================================
+ * キャンバス操作（ボーン回転 / 4x4メッシュ頂点直接ドラッグ打刻 / パン）
+ * ============================================================================ */
+let dragState = null;
+
+function findHitMeshVertex(ch, anim, frame, slot, sx, sy) {
+  const info = getSlotTransformInfo(ch, anim, frame, slot);
+  if (!info) return null;
+  const offsets = sampleMeshTrack(anim.meshTracks?.[slot.id], frame, info.cols, info.rows);
+  let best = null;
+  let bestDist = 14; // ピクセル許容半径
+
+  for (let r = 0; r < info.rows; r++) {
+    for (let c = 0; c < info.cols; c++) {
+      const hit = offsets.find((v) => v.c === c && v.r === r);
+      const base = info.getBaseLocal(c, r);
+      const lx = base.x + (hit ? hit.dx : 0);
+      const ly = base.y + (hit ? hit.dy : 0);
+      const sp = info.localToScreen(lx, ly);
+      const d = Math.hypot(sx - sp.x, sy - sp.y);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = { c, r, info };
+      }
+    }
+  }
+  return best;
+}
+
+stageCanvas.addEventListener("pointerdown", (e) => {
+  const rect = stageCanvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  const ch = getChar();
+  const anim = getAnim(ch);
+  if (!anim) return;
+
+  setPausedAtFrame(state.frame);
+
+  if (state.toolMode === "mesh") {
+    const slot = ch.slots.find((s) => s.id === state.selectedSlotId) || ch.slots[0];
+    if (slot) {
+      const hitVert = findHitMeshVertex(ch, anim, state.frame, slot, sx, sy);
+      if (hitVert) {
+        state.selectedMeshVertex = { c: hitVert.c, r: hitVert.r };
+        dragState = {
+          type: "mesh",
+          slotId: slot.id,
+          c: hitVert.c,
+          r: hitVert.r,
+          info: hitVert.info,
+        };
+        stageCanvas.setPointerCapture(e.pointerId);
+        renderInspector();
+        renderViewport();
+        return;
+      }
+    }
+  }
+
+  const originX = rect.width * 0.5 + state.pan.x;
+  const originY = rect.height * 0.72 + state.pan.y;
+  const { world, dir } = computeWorldBones(ch, anim, state.frame);
+  const bone = ch.bones.find((b) => b.id === state.selectedBoneId);
+  const wb = bone ? world.get(bone.id) : null;
+
+  if (wb && state.toolMode === "bone") {
+    const jx = originX + wb.x * dir * state.zoom;
+    const jy = originY - wb.y * state.zoom;
+    if (Math.hypot(sx - jx, sy - jy) < 48) {
+      dragState = {
+        type: "bone",
+        bone,
+        jx,
+        jy,
+        dir,
+      };
+      stageCanvas.setPointerCapture(e.pointerId);
+      return;
+    }
+  }
+
+  dragState = {
+    type: "pan",
+    panX: state.pan.x,
+    panY: state.pan.y,
+    clientX: e.clientX,
+    clientY: e.clientY,
+  };
+  stageCanvas.setPointerCapture(e.pointerId);
+});
+
+stageCanvas.addEventListener("pointermove", (e) => {
+  if (!dragState) return;
+  const rect = stageCanvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  const ch = getChar();
+  const anim = getAnim(ch);
+
+  if (dragState.type === "mesh") {
+    const slot = ch.slots.find((s) => s.id === dragState.slotId);
+    if (!slot || !anim) return;
+    const latestInfo = getSlotTransformInfo(ch, anim, state.frame, slot);
+    if (!latestInfo) return;
+    const localPt = latestInfo.screenToLocal(sx, sy);
+    const basePt = latestInfo.getBaseLocal(dragState.c, dragState.r);
+    const dx = Math.round(localPt.x - basePt.x);
+    const dy = Math.round(localPt.y - basePt.y);
+
+    upsertMeshVertexAtFrame(anim, slot.id, state.frame, dragState.c, dragState.r, dx, dy);
+    renderViewport();
+    renderTimeline();
+    renderInspector();
+  } else if (dragState.type === "bone") {
+    const angleDeg = (Math.atan2(-(sy - dragState.jy), (sx - dragState.jx) * dragState.dir) * 180) / Math.PI - 90;
+    const { world } = computeWorldBones(ch, anim, state.frame);
+    const wb = world.get(dragState.bone.id);
+    const parentRot = dragState.bone.parentId && world.get(dragState.bone.parentId) ? world.get(dragState.bone.parentId).rot : 0;
+    upsertBoneKeyAtFrame(anim, dragState.bone.id, state.frame, {
+      x: wb?.local.x ?? 0,
+      y: wb?.local.y ?? 0,
+      rot: Math.round(angleDeg - parentRot),
+      sx: wb?.local.sx ?? 1,
+      sy: wb?.local.sy ?? 1,
+      ease: wb?.local.ease || "cubic-out",
+    });
+    renderViewport();
+    renderTimeline();
+    renderInspector();
+  } else if (dragState.type === "pan") {
+    state.pan.x = dragState.panX + (e.clientX - dragState.clientX);
+    state.pan.y = dragState.panY + (e.clientY - dragState.clientY);
+    renderViewport();
+  }
+});
+
+stageCanvas.addEventListener("pointerup", () => {
+  dragState = null;
+});
+
+function tick(now) {
+  const dt = now - lastTick;
+  lastTick = now;
+  const ch = getChar();
+  const anim = getAnim(ch);
+  const fps = Math.max(1, Number(ch.fps) || 60);
+  const frameMs = 1000 / fps;
+
+  if (state.playing && anim) {
+    accMs += dt;
+    while (accMs >= frameMs) {
+      accMs -= frameMs;
+      if (state.frame >= anim.durationFrames) {
+        if (anim.loop) {
+          state.frame = 0;
+        } else {
+          state.frame = anim.durationFrames;
+          state.playing = false;
+          state.stopped = true;
+          syncPlaybackUI();
+          break;
+        }
+      } else {
+        state.frame += 1;
+      }
+    }
+    frameInfoBadge.textContent = `Frame ${state.frame} / ${anim.durationFrames}`;
+    playheadLine.style.left = `${170 + state.frame * PX_PER_FRAME}px`;
+    renderViewport();
+  }
+  requestAnimationFrame(tick);
+}
+
+function renderAll() {
+  syncSelectors();
+  renderLists();
+  renderInspector();
+  renderTimeline();
+  renderViewport();
+}
+
+// 再生 / 一時停止 / 停止 / コマ送り
+playBtn.addEventListener("click", () => {
+  const anim = getAnim();
+  if (!anim) return;
+  if (!state.playing) {
+    if (state.stopped || state.frame >= anim.durationFrames) {
+      state.frame = 0;
+    }
+    state.playing = true;
+    state.stopped = false;
+    accMs = 0;
+    syncPlaybackUI();
+    renderAll();
+  } else {
+    state.playing = false;
+    state.stopped = false;
+    accMs = 0;
+    syncPlaybackUI();
+  }
+});
+
+stopBtn.addEventListener("click", () => {
+  state.playing = false;
+  state.stopped = true;
+  state.frame = 0;
+  accMs = 0;
+  syncPlaybackUI();
+  renderAll();
+});
+
+prevFrameBtn.addEventListener("click", () => {
+  setPausedAtFrame(state.frame - 1);
+  renderAll();
+});
+
+nextFrameBtn.addEventListener("click", () => {
+  setPausedAtFrame(state.frame + 1);
+  renderAll();
+});
+
+// ZIP一括インポート
+const zipFileInput = document.getElementById("zipFileInput");
+document.getElementById("importZipBtn").addEventListener("click", () => {
+  zipFileInput.value = "";
+  zipFileInput.click();
+});
+zipFileInput.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    await importCharacterZip(file);
+  } catch (err) {
+    alert(`ZIPインポートエラー: ${err.message}`);
+  }
+});
+
+characterSelect.addEventListener("change", () => {
+  state.activeCharId = characterSelect.value;
+  const ch = getChar();
+  state.selectedBoneId = ch.bones[0]?.id || null;
+  state.selectedSlotId = ch.slots[0]?.id || null;
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  renderAll();
+});
+
+animationSelect.addEventListener("change", () => {
+  state.activeAnimName = animationSelect.value;
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  renderAll();
+});
+
+document.getElementById("addAnimBtn").addEventListener("click", () => {
+  const name = prompt("新規アニメーション名（例: dash_attack）:", "dash_attack");
+  if (!name) return;
+  const ch = getChar();
+  ch.animations[name] = {
+    durationFrames: 36,
+    loop: false,
+    phases: [
+      { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 10, color: "#7c3aed" },
+      { name: "active", label: "発生", startFrame: 11, endFrame: 18, color: "#dc2626" },
+      { name: "recovery", label: "硬直", startFrame: 19, endFrame: 36, color: "#2563eb" },
+    ],
+    boneTracks: {},
+    meshTracks: {},
+    slotOrderTracks: {},
+    boxes: [],
+    events: [],
+  };
+  state.activeAnimName = name;
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  renderAll();
+});
+
+document.getElementById("addBoneBtn").addEventListener("click", () => {
+  const id = prompt("新規ボーンID（例: tail_1）:", `bone_${Date.now().toString().slice(-3)}`);
+  if (!id) return;
+  const ch = getChar();
+  ch.bones.push({
+    id,
+    role: "limb",
+    parentId: state.selectedBoneId || "root",
+    length: 40,
+    notes: "",
+    bindPose: { x: 0, y: 30, rot: 0, sx: 1, sy: 1 },
+  });
+  state.selectedBoneId = id;
+  renderAll();
+});
+
+const partFileInput = document.getElementById("partFileInput");
+document.getElementById("addPartFileBtn").addEventListener("click", () => partFileInput.click());
+partFileInput.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const ch = getChar();
+  const partId = `part_${file.name.replace(/[^a-zA-Z0-9_-]/g, "_")}_${Date.now().toString().slice(-3)}`;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    state.loadedImages[getImageKey(ch.id, partId)] = img;
+    ch.parts[partId] = {
+      id: partId,
+      name: file.name,
+      file: `parts/${file.name}`,
+      kind: "image",
+      w: Math.min(160, img.naturalWidth),
+      h: Math.min(160, img.naturalHeight),
+      color: "#60a5fa",
+      pivotX: 0.5,
+      pivotY: 0.5,
+      meshCols: 4,
+      meshRows: 4,
+    };
+    const slotId = `slot_${partId}`;
+    ch.slots.push({
+      id: slotId,
+      boneId: state.selectedBoneId || "pelvis",
+      partId,
+      zOrder: 40,
+      visible: true,
+    });
+    state.selectedSlotId = slotId;
+    renderAll();
+  };
+  img.src = url;
+});
+
+loopChk.addEventListener("change", () => {
+  getAnim().loop = loopChk.checked;
+});
+fpsInput.addEventListener("change", () => {
+  getChar().fps = Math.max(1, Number(fpsInput.value) || 60);
+});
+durationInput.addEventListener("change", () => {
+  getAnim().durationFrames = Math.max(1, Number(durationInput.value) || 42);
+  renderAll();
+});
+
+document.getElementById("setKeyBtn").addEventListener("click", () => {
+  const ch = getChar();
+  const anim = getAnim(ch);
+  const { world } = computeWorldBones(ch, anim, state.frame);
+  const wb = world.get(state.selectedBoneId);
+  if (wb) {
+    upsertBoneKeyAtFrame(anim, state.selectedBoneId, state.frame, {
+      x: wb.local.x,
+      y: wb.local.y,
+      rot: wb.local.rot,
+      sx: wb.local.sx,
+      sy: wb.local.sy,
+      ease: wb.local.ease || "cubic-out",
+    });
+  }
+  renderAll();
+});
+
+document.getElementById("delKeyBtn").addEventListener("click", () => {
+  const anim = getAnim();
+  const sel = state.selectedTrackKey;
+  if (!sel) return;
+  if (sel.kind === "bone" && anim.boneTracks?.[sel.targetId]) {
+    anim.boneTracks[sel.targetId].splice(sel.index, 1);
+  } else if (sel.kind === "mesh" && anim.meshTracks?.[sel.targetId]) {
+    anim.meshTracks[sel.targetId].splice(sel.index, 1);
+  } else if (sel.kind === "box") {
+    const box = anim.boxes?.find((b) => b.id === sel.targetId);
+    if (box?.keys) box.keys.splice(sel.index, 1);
+  } else if (sel.kind === "event" && anim.events) {
+    anim.events.splice(sel.index, 1);
+  }
+  state.selectedTrackKey = null;
+  renderAll();
+});
+
+document.getElementById("toolSelectBtn").addEventListener("click", (e) => {
+  state.toolMode = "bone";
+  e.target.classList.add("active");
+  document.getElementById("toolMeshBtn").classList.remove("active");
+  renderAll();
+});
+document.getElementById("toolMeshBtn").addEventListener("click", (e) => {
+  state.toolMode = "mesh";
+  e.target.classList.add("active");
+  document.getElementById("toolSelectBtn").classList.remove("active");
+  renderAll();
+});
+document.getElementById("onionSkinChk").addEventListener("change", (e) => {
+  state.onionSkin = e.target.checked;
+  renderViewport();
+});
+document.getElementById("showBonesChk").addEventListener("change", (e) => {
+  state.showBones = e.target.checked;
+  renderViewport();
+});
+document.getElementById("showBoxesChk").addEventListener("change", (e) => {
+  state.showBoxes = e.target.checked;
+  renderViewport();
+});
+document.getElementById("flipFacingBtn").addEventListener("click", () => {
+  const ch = getChar();
+  ch.facing = ch.facing === "left" ? "right" : "left";
+  renderViewport();
+});
+document.getElementById("resetViewBtn").addEventListener("click", () => {
+  state.pan = { x: 0, y: 0 };
+  state.zoom = 1.15;
+  renderViewport();
+});
+
+document.getElementById("saveLocalBtn").addEventListener("click", () => {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({
+    characters: state.characters,
+    activeCharId: state.activeCharId,
+    activeAnimName: state.activeAnimName,
+  }));
+  alert("ブラウザのlocalStorageに保存しました。");
+});
+
+const ioDialog = document.getElementById("ioDialog");
+const ioDialogTitle = document.getElementById("ioDialogTitle");
+const ioExtraArea = document.getElementById("ioExtraArea");
+const summaryArea = document.getElementById("summaryArea");
+const jsonExportArea = document.getElementById("jsonExportArea");
+const ioSingleLabel = document.getElementById("ioSingleLabel");
+const ioTextarea = document.getElementById("ioTextarea");
+const copySummaryBtn = document.getElementById("copySummaryBtn");
+const copyJsonBtn = document.getElementById("copyJsonBtn");
+const downloadJsonBtn = document.getElementById("downloadJsonBtn");
+const applyImportBtn = document.getElementById("applyImportBtn");
+
+function buildSummaryText(ch, animName, anim) {
+  const phasesText = (anim.phases || []).map((p) => `- ${p.name} (${p.label || ""}): ${p.startFrame}F 〜 ${p.endFrame}F`).join("\n") || "- (未設定)";
+  const boxesText = (anim.boxes || []).map((b) => {
+    const activeFrames = (b.keys || []).filter((k) => k.active).map((k) => k.frame);
+    return `- [${b.type}] ${b.id} (bone: ${b.boneId}): active keys @ [${activeFrames.join(", ")}]`;
+  }).join("\n") || "- (なし)";
+  const eventsText = (anim.events || []).map((ev) => `- ${ev.frame}F: ${ev.name} ${JSON.stringify(ev.params || {})}`).join("\n") || "- (なし)";
+  const bonesText = ch.bones.map((b) => `${b.id}(role=${b.role || "-"}, parent=${b.parentId || "none"})`).join(", ");
+
+  return [
+    `# Motion Summary: ${ch.name} (${ch.id}) / ${animName}`,
+    `Archetype Hint: ${ch.archetypeHint || "custom"} | FPS: ${ch.fps || 60} | Duration: ${anim.durationFrames}F | Loop: ${anim.loop}`,
+    `Notes: ${ch.notes || "-"}`,
+    `Bones: ${bonesText}`,
+    `\n## Phases`,
+    phasesText,
+    `\n## Hit/Hurt Boxes`,
+    boxesText,
+    `\n## Events`,
+    eventsText,
+  ].join("\n");
+}
+
+document.getElementById("exportJsonBtn").addEventListener("click", () => {
+  const ch = getChar();
+  const animName = state.activeAnimName;
+  const anim = getAnim(ch);
+  const payload = {
+    format: "keshin-action-2d-proto",
+    character: ch,
+    animationName: animName,
+    animation: anim,
+  };
+  const jsonStr = JSON.stringify(payload, null, 2);
+  const sumStr = buildSummaryText(ch, animName, anim);
+
+  ioDialogTitle.textContent = "JSON ＋ 組み込みAI向け要約 出力";
+  ioExtraArea.style.display = "grid";
+  summaryArea.value = sumStr;
+  jsonExportArea.value = jsonStr;
+  ioSingleLabel.style.display = "none";
+  copySummaryBtn.style.display = "inline-block";
+  copyJsonBtn.style.display = "inline-block";
+  downloadJsonBtn.style.display = "inline-block";
+  applyImportBtn.style.display = "none";
+  ioDialog.showModal();
+});
+
+document.getElementById("importJsonBtn").addEventListener("click", () => {
+  ioDialogTitle.textContent = "外部AI / 編集済みJSON インポート";
+  ioExtraArea.style.display = "none";
+  ioSingleLabel.style.display = "flex";
+  ioTextarea.value = "";
+  copySummaryBtn.style.display = "none";
+  copyJsonBtn.style.display = "none";
+  downloadJsonBtn.style.display = "none";
+  applyImportBtn.style.display = "inline-block";
+  ioDialog.showModal();
+});
+
+applyImportBtn.addEventListener("click", () => {
+  try {
+    const parsed = JSON.parse(ioTextarea.value);
+    const ch = getChar();
+    if (parsed.animation && parsed.animationName) {
+      ch.animations[parsed.animationName] = parsed.animation;
+      state.activeAnimName = parsed.animationName;
+    } else if (parsed.durationFrames || parsed.boneTracks || parsed.boxes || parsed.events) {
+      ch.animations[state.activeAnimName] = { ...getAnim(ch), ...parsed };
+    } else if (Array.isArray(parsed.characters)) {
+      state.characters = parsed.characters;
+      state.activeCharId = parsed.characters[0].id;
+    } else {
+      throw new Error("認識できないJSON構造です");
+    }
+    state.playing = false;
+    state.stopped = true;
+    state.frame = 0;
+    ioDialog.close();
+    renderAll();
+  } catch (err) {
+    alert(`JSON読み込みエラー: ${err.message}`);
+  }
+});
+
+copySummaryBtn.addEventListener("click", () => navigator.clipboard?.writeText(summaryArea.value));
+copyJsonBtn.addEventListener("click", () => navigator.clipboard?.writeText(jsonExportArea.value));
+downloadJsonBtn.addEventListener("click", () => {
+  const ch = getChar();
+  const blob = new Blob([jsonExportArea.value], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${ch.id}_${state.activeAnimName}.json`;
+  a.click();
+});
+document.getElementById("closeIoDialogBtn").addEventListener("click", () => ioDialog.close());
+
+window.addEventListener("resize", renderViewport);
+renderAll();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
