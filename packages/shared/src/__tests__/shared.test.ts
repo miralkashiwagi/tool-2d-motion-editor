@@ -8,11 +8,13 @@ import {
   createEmptyAnimation,
   createZipArchive,
   DEFAULT_TRANSFORM,
+  diffAnimations,
   EASINGS,
   evalBoxesAtFrame,
   evalEventsAtFrame,
   extractZipArchive,
   findEntryByPath,
+  formatAnimationDiffSummary,
   getSortedSlotsAtFrame,
   guessMimeType,
   lerp,
@@ -539,5 +541,225 @@ describe("zipUtils", () => {
 
     const extracted = await extractZipArchive(zipBytes);
     expect(extracted.get("parts/compressed.txt")).toEqual(payload);
+  });
+});
+
+describe("diffAnimations & formatAnimationDiffSummary", () => {
+  it("reports hasChanges=false when two animations are identical (ignoring _aiEdited metadata)", () => {
+    const base: AnimationSpec = {
+      ...createEmptyAnimation(30, false),
+      phases: [{ name: "active", label: "発生", startFrame: 8, endFrame: 14 }],
+      boneTracks: {
+        wing: [
+          { frame: 0, x: 0, y: 0, rot: -10, sx: 1, sy: 1, _aiEdited: true },
+          { frame: 10, x: 5, y: 2, rot: 45, sx: 1, sy: 1, ease: "cubic-out" },
+        ],
+      },
+      meshTracks: {
+        slot_wing: [
+          { frame: 10, ease: "linear", offsets: [{ c: 3, r: 1, dx: 12, dy: -6 }], _aiEdited: true },
+        ],
+      },
+      boxes: [
+        {
+          id: "hitbox_main",
+          type: "hitbox",
+          boneId: "wing",
+          payload: { damage: 20 },
+          keys: [
+            { frame: 8, active: true, x: 10, y: 0, w: 60, h: 40 },
+            { frame: 15, active: false, x: 10, y: 0, w: 60, h: 40 },
+          ],
+        },
+      ],
+      events: [{ frame: 8, name: "play_se", params: { cue: "slash" } }],
+    };
+
+    const clone: AnimationSpec = structuredClone(base);
+    clone.boneTracks.wing[0]._aiEdited = false;
+    clone.meshTracks.slot_wing[0]._aiEdited = false;
+
+    const diff = diffAnimations(base, clone);
+    expect(diff.hasChanges).toBe(false);
+    expect(diff.boneTracks).toEqual([]);
+    expect(diff.meshTracks).toEqual([]);
+    expect(diff.phases).toEqual({ added: [], removed: [], changed: [] });
+    expect(diff.boxes).toEqual({ added: [], removed: [], changed: [] });
+    expect(diff.events).toEqual({ added: [], removed: [], changed: [] });
+
+    const summary = formatAnimationDiffSummary(diff, {
+      characterId: "enemy_wyvern",
+      animationName: "wing_slash",
+    });
+    expect(summary).toContain("enemy_wyvern / wing_slash");
+    expect(summary).toContain("No changes detected.");
+  });
+
+  it("detects duration, loop, bone, mesh, phase, box, and event changes and formats Markdown summary", () => {
+    const before: AnimationSpec = {
+      durationFrames: 30,
+      loop: false,
+      phases: [
+        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 9 },
+        { name: "active", label: "発生", startFrame: 10, endFrame: 16 },
+        { name: "recovery", label: "硬直", startFrame: 17, endFrame: 29 },
+      ],
+      boneTracks: {
+        wing: [
+          { frame: 0, x: 0, y: 0, rot: -45, sx: 1, sy: 1 },
+          { frame: 10, x: 10, y: 5, rot: 30, sx: 1, sy: 1, ease: "linear" },
+          { frame: 20, x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        ],
+      },
+      meshTracks: {
+        slot_wing: [
+          { frame: 10, offsets: [{ c: 3, r: 0, dx: 10, dy: 0 }] },
+        ],
+      },
+      slotOrderTracks: {},
+      boxes: [
+        {
+          id: "hitbox_main",
+          type: "hitbox",
+          boneId: "wing",
+          payload: { damage: 20 },
+          keys: [
+            { frame: 10, active: true, x: 10, y: 0, w: 60, h: 40 },
+            { frame: 17, active: false, x: 10, y: 0, w: 60, h: 40 },
+          ],
+        },
+        {
+          id: "old_hurtbox",
+          type: "hurtbox",
+          boneId: "root",
+          keys: [{ frame: 0, active: true, x: 0, y: 0, w: 40, h: 60 }],
+        },
+      ],
+      events: [
+        { frame: 10, name: "play_se", params: { cue: "swing_v1" } },
+        { frame: 25, name: "cleanup", params: { reset: true } },
+      ],
+    };
+
+    const after: AnimationSpec = {
+      durationFrames: 34,
+      loop: true,
+      phases: [
+        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 7 },
+        { name: "active", label: "発生", startFrame: 8, endFrame: 16 },
+        { name: "follow_through", label: "余韻", startFrame: 17, endFrame: 33 },
+      ],
+      boneTracks: {
+        wing: [
+          { frame: 0, x: 0, y: 0, rot: -45, sx: 1, sy: 1 },
+          { frame: 10, x: 10, y: 5, rot: 65, sx: 1.2, sy: 1, ease: "cubic-out" },
+          { frame: 28, x: 0, y: 0, rot: -10, sx: 1, sy: 1 },
+        ],
+      },
+      meshTracks: {
+        slot_wing: [
+          { frame: 10, offsets: [{ c: 3, r: 0, dx: 24, dy: -8 }] },
+          { frame: 16, offsets: [{ c: 2, r: 2, dx: 4, dy: 4 }] },
+        ],
+      },
+      slotOrderTracks: {},
+      boxes: [
+        {
+          id: "hitbox_main",
+          type: "hitbox",
+          boneId: "wing",
+          payload: { damage: 30 },
+          keys: [
+            { frame: 8, active: true, x: 10, y: 0, w: 80, h: 50 },
+            { frame: 17, active: false, x: 10, y: 0, w: 80, h: 50 },
+          ],
+        },
+        {
+          id: "tip_hitbox",
+          type: "hitbox",
+          boneId: "wing",
+          keys: [{ frame: 12, active: true, x: 40, y: 0, w: 30, h: 30 }],
+        },
+      ],
+      events: [
+        { frame: 10, name: "play_se", params: { cue: "swing_v2" } },
+        { frame: 12, name: "spawn_vfx", params: { id: "arc" } },
+      ],
+    };
+
+    const diff = diffAnimations(before, after);
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.durationFrames).toEqual({ before: 30, after: 34 });
+    expect(diff.loop).toEqual({ before: false, after: true });
+
+    expect(diff.boneTracks).toEqual([
+      {
+        boneId: "wing",
+        addedFrames: [28],
+        removedFrames: [20],
+        changedFrames: [
+          {
+            frame: 10,
+            before: { rot: 30, sx: 1, ease: "linear" },
+            after: { rot: 65, sx: 1.2, ease: "cubic-out" },
+          },
+        ],
+      },
+    ]);
+
+    expect(diff.meshTracks).toEqual([
+      {
+        partId: "slot_wing",
+        addedFrames: [16],
+        removedFrames: [],
+        changedFrames: [10],
+      },
+    ]);
+
+    expect(diff.phases.added.map((p) => p.name)).toEqual(["follow_through"]);
+    expect(diff.phases.removed.map((p) => p.name)).toEqual(["recovery"]);
+    expect(diff.phases.changed.map((c) => c.name)).toEqual([
+      "anticipation",
+      "active",
+    ]);
+
+    expect(diff.boxes.added).toEqual(["tip_hitbox"]);
+    expect(diff.boxes.removed).toEqual(["old_hurtbox"]);
+    expect(diff.boxes.changed).toEqual([
+      {
+        id: "hitbox_main",
+        type: "hitbox",
+        boneId: "wing",
+        beforeActiveFrames: [10],
+        afterActiveFrames: [8],
+        payloadChanged: true,
+      },
+    ]);
+
+    expect(diff.events.added).toEqual([
+      { frame: 12, name: "spawn_vfx", params: { id: "arc" } },
+    ]);
+    expect(diff.events.removed).toEqual([
+      { frame: 25, name: "cleanup", params: { reset: true } },
+    ]);
+    expect(diff.events.changed).toHaveLength(1);
+    expect(diff.events.changed[0]).toMatchObject({ frame: 10, name: "play_se" });
+
+    const summary = formatAnimationDiffSummary(diff, {
+      characterId: "enemy_dragon",
+      animationName: "slash",
+      baseLabel: "ai_rev_1",
+      targetLabel: "current",
+    });
+    expect(summary).toContain("# Motion Diff: enemy_dragon / slash");
+    expect(summary).toContain("`ai_rev_1` -> `current`");
+    expect(summary).toContain("Duration: 30F -> 34F");
+    expect(summary).toContain("Loop: false -> true");
+    expect(summary).toContain("`wing`:");
+    expect(summary).toContain("rot: 30 -> 65");
+    expect(summary).toContain("`slot_wing`:");
+    expect(summary).toContain("hitbox_main");
+    expect(summary).toContain("payload changed");
+    expect(summary).toContain("spawn_vfx");
   });
 });

@@ -3,3 +3,4 @@ export * from "./interpolate";
 export * from "./mesh";
 export * from "./summary";
 export * from "./zipUtils";
+export * from "./diff";

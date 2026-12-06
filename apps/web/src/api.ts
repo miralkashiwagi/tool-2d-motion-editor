@@ -1,8 +1,17 @@
 import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
 
+const STORAGE_API_BASE_KEY = "motion_editor_api_base";
+const STORAGE_AUTH_TOKEN_KEY = "motion_editor_auth_token";
+
+export interface ConnectionConfig {
+  apiBaseUrl: string;
+  authToken: string;
+}
+
 export interface HealthResponse {
   ok: boolean;
   service?: string;
+  authRequired?: boolean;
 }
 
 export interface CharacterSummary {
@@ -38,16 +47,89 @@ export interface UploadedAssetResponse {
   size: number;
 }
 
+export interface SnapshotResponse {
+  revisionId: string;
+  r2SnapshotKey: string;
+  createdAt: string;
+}
+
+const assetUrlCache = new Map<string, string>();
+const assetInFlight = new Map<string, Promise<string | null>>();
+
+function readStorageItem(key: string): string {
+  try {
+    return localStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStorageItem(key: string, value: string): void {
+  try {
+    if (value) {
+      localStorage.setItem(key, value);
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+export function getConnectionConfig(): ConnectionConfig {
+  return {
+    apiBaseUrl: readStorageItem(STORAGE_API_BASE_KEY).trim().replace(/\/+$/, ""),
+    authToken: readStorageItem(STORAGE_AUTH_TOKEN_KEY).trim(),
+  };
+}
+
+export function setConnectionConfig(
+  partial: Partial<ConnectionConfig>,
+): ConnectionConfig {
+  const prev = getConnectionConfig();
+  const next: ConnectionConfig = {
+    apiBaseUrl:
+      partial.apiBaseUrl !== undefined
+        ? partial.apiBaseUrl.trim().replace(/\/+$/, "")
+        : prev.apiBaseUrl,
+    authToken:
+      partial.authToken !== undefined
+        ? partial.authToken.trim()
+        : prev.authToken,
+  };
+  writeStorageItem(STORAGE_API_BASE_KEY, next.apiBaseUrl);
+  writeStorageItem(STORAGE_AUTH_TOKEN_KEY, next.authToken);
+  return next;
+}
+
+export function hasAuthToken(): boolean {
+  return getConnectionConfig().authToken.length > 0;
+}
+
+function resolveApiUrl(path: string): string {
+  const { apiBaseUrl } = getConnectionConfig();
+  if (!apiBaseUrl) return path;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${apiBaseUrl}${normalizedPath}`;
+}
+
 async function safeFetch(
   input: string,
   init?: RequestInit,
   timeoutMs = 8000,
+  options?: { skipAuth?: boolean },
 ): Promise<Response | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(input, {
+    const headers = new Headers(init?.headers);
+    const { authToken } = getConnectionConfig();
+    if (!options?.skipAuth && authToken && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${authToken}`);
+    }
+    return await fetch(resolveApiUrl(input), {
       ...init,
+      headers,
       signal: controller.signal,
     });
   } catch {
@@ -58,6 +140,9 @@ async function safeFetch(
 }
 
 async function readErrorMessage(res: Response): Promise<string> {
+  if (res.status === 401) {
+    return "認証が必要です（接続設定から Bearer トークンを入力）";
+  }
   try {
     const data = (await res.json()) as { error?: string };
     if (data && typeof data.error === "string") return data.error;
@@ -68,7 +153,12 @@ async function readErrorMessage(res: Response): Promise<string> {
 }
 
 export async function fetchHealth(timeoutMs = 2000): Promise<HealthResponse | null> {
-  const res = await safeFetch("/health", { method: "GET" }, timeoutMs);
+  const res = await safeFetch(
+    "/health",
+    { method: "GET" },
+    timeoutMs,
+    { skipAuth: true },
+  );
   if (!res || !res.ok) return null;
   try {
     const data = (await res.json()) as HealthResponse;
@@ -78,19 +168,40 @@ export async function fetchHealth(timeoutMs = 2000): Promise<HealthResponse | nu
   }
 }
 
-export async function fetchCharacters(): Promise<CharacterSummary[] | null> {
+export async function fetchCharactersResult(): Promise<
+  ApiResult<CharacterSummary[]>
+> {
   const res = await safeFetch("/api/characters", { method: "GET" });
-  if (!res || !res.ok) return null;
+  if (!res) {
+    return { ok: false, error: "Worker に接続できませんでした。" };
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: await readErrorMessage(res),
+    };
+  }
   try {
     const data = (await res.json()) as
       | { characters?: CharacterSummary[] }
       | CharacterSummary[];
-    if (Array.isArray(data)) return data;
-    if (Array.isArray(data?.characters)) return data.characters;
-    return null;
-  } catch {
-    return null;
+    if (Array.isArray(data)) return { ok: true, data };
+    if (Array.isArray(data?.characters)) {
+      return { ok: true, data: data.characters };
+    }
+    return { ok: true, data: [] };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function fetchCharacters(): Promise<CharacterSummary[] | null> {
+  const res = await fetchCharactersResult();
+  return res.ok ? (res.data ?? []) : null;
 }
 
 export async function fetchCharacter(id: string): Promise<CharacterSpec | null> {
@@ -174,6 +285,48 @@ export async function saveAnimation(
   }
 
   return { ok: true, data: animation };
+}
+
+export async function createAnimationSnapshot(
+  characterId: string,
+  animName: string,
+  source: "human" | "ai",
+  note?: string,
+): Promise<ApiResult<SnapshotResponse>> {
+  const trimmedNote = note?.trim();
+  const res = await safeFetch(
+    `/api/characters/${encodeURIComponent(characterId)}/animations/${encodeURIComponent(animName)}/snapshots`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source,
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      }),
+    },
+  );
+
+  if (!res) {
+    return { ok: false, error: "Worker に接続できませんでした。" };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: await readErrorMessage(res),
+    };
+  }
+
+  try {
+    const data = (await res.json()) as SnapshotResponse;
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export async function uploadCharacterZip(
@@ -265,4 +418,32 @@ export async function uploadPartAsset(
 
 export function getAssetUrl(r2Key: string): string {
   return `/api/assets/${encodeURIComponent(r2Key)}`;
+}
+
+export async function fetchAssetObjectUrl(r2Key: string): Promise<string | null> {
+  const { apiBaseUrl, authToken } = getConnectionConfig();
+  const cacheKey = `${apiBaseUrl}\0${authToken}\0${r2Key}`;
+  const cached = assetUrlCache.get(cacheKey);
+  if (cached) return cached;
+
+  const existing = assetInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    const res = await safeFetch(getAssetUrl(r2Key), { method: "GET" }, 15000);
+    if (!res || !res.ok) return null;
+    try {
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      assetUrlCache.set(cacheKey, objectUrl);
+      return objectUrl;
+    } catch {
+      return null;
+    } finally {
+      assetInFlight.delete(cacheKey);
+    }
+  })();
+
+  assetInFlight.set(cacheKey, task);
+  return task;
 }

@@ -227,6 +227,15 @@ function createMockD1(): D1Database {
 
     if (
       norm.startsWith(
+        "SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at FROM revisions WHERE id = ?",
+      )
+    ) {
+      const hit = revisions.get(String(params[0]));
+      return hit ? [hit] : [];
+    }
+
+    if (
+      norm.startsWith(
         "SELECT id, character_id, animation_name, r2_snapshot_key FROM revisions WHERE id = ?",
       )
     ) {
@@ -241,6 +250,11 @@ function createMockD1(): D1Database {
             },
           ]
         : [];
+    }
+
+    if (norm.startsWith("DELETE FROM revisions WHERE id = ?")) {
+      revisions.delete(String(params[0]));
+      return [];
     }
 
     throw new Error(`Mock D1 unsupported query: ${norm}`);
@@ -336,6 +350,12 @@ function createMockR2(): R2Bucket {
         json: async <T = unknown>() =>
           JSON.parse(new TextDecoder("utf-8").decode(copy)) as T,
       } as unknown as R2ObjectBody;
+    },
+    delete: async (keys: string | string[]) => {
+      const keyList = Array.isArray(keys) ? keys : [keys];
+      for (const k of keyList) {
+        store.delete(k);
+      }
     },
   } as unknown as R2Bucket;
 }
@@ -827,6 +847,9 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "upsert_bone_keyframes",
       "upsert_mesh_keyframes",
       "set_attack_window",
+      "list_revisions",
+      "get_motion_diff",
+      "get_export_payload",
     ]);
 
     const callTool = async (name: string, args: Record<string, unknown>) => {
@@ -966,5 +989,205 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(evalEventsAtFrame(savedAttackJson.animation, 12)[0].name).toBe(
       "play_se",
     );
+
+    // Verify new MCP tools: list_revisions, get_motion_diff, get_export_payload
+    const aiSnap = await callTool("create_snapshot", {
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+      source: "ai",
+      note: "AI initial wing_gust",
+    });
+    const aiRevId = aiSnap.structuredContent.revisionId as string;
+
+    // Simulate human tweak via REST
+    const tweakedAttack: AnimationSpec = {
+      ...savedAttackJson.animation,
+      durationFrames: 42,
+      boneTracks: {
+        ...savedAttackJson.animation.boneTracks,
+        wing: [
+          { frame: 0, x: 10, y: 20, rot: -60, sx: 1, sy: 1 },
+          { frame: 12, x: 10, y: 20, rot: 75, sx: 1, sy: 1 },
+        ],
+      },
+    };
+    await callWorker(env, "/api/characters/enemy_dragon/animations/wing_gust", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(tweakedAttack),
+    });
+    await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust/snapshots",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "human",
+          note: "溜めを深くして振り抜き角度を増やした",
+        }),
+      },
+    );
+
+    const revListTool = await callTool("list_revisions", {
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+    });
+    const listedRevs = revListTool.structuredContent.revisions as Array<{
+      id: string;
+      source: string;
+      note?: string;
+    }>;
+    expect(listedRevs).toHaveLength(2);
+    expect(listedRevs[0].source).toBe("human");
+    expect(listedRevs[1].id).toBe(aiRevId);
+
+    const diffTool = await callTool("get_motion_diff", {
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+    });
+    const diffObj = diffTool.structuredContent.diff as {
+      hasChanges: boolean;
+      durationFrames?: { before: number; after: number };
+      boneTracks: Array<{ boneId: string; addedFrames: number[] }>;
+    };
+    expect(diffObj.hasChanges).toBe(true);
+    expect(diffObj.durationFrames).toEqual({ before: 36, after: 42 });
+    expect(diffObj.boneTracks[0].boneId).toBe("wing");
+    expect(diffObj.boneTracks[0].addedFrames).toEqual([0, 12]);
+    expect(diffTool.content[0].text).toContain("溜めを深くして振り抜き角度を増やした");
+    expect(
+      (diffTool.structuredContent.base as { id: string }).id,
+    ).toBe(aiRevId);
+
+    const exportTool = await callTool("get_export_payload", {
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+    });
+    expect(
+      (exportTool.structuredContent.payload as { format: string }).format,
+    ).toBe("keshin-action-2d-v1");
+    expect(exportTool.structuredContent.summary as string).toContain(
+      "wing_gust",
+    );
+  });
+
+  it("enforces Bearer auth, REQUIRE_AUTH fail-closed, /mcp GET/DELETE, and ASSETS fallback", async () => {
+    const mockAssets = {
+      fetch: async (req: Request) =>
+        new Response(`asset:${new URL(req.url).pathname}`, { status: 200 }),
+    } as unknown as Fetcher;
+
+    const misconfiguredEnv: Env = {
+      ...createTestEnv(),
+      REQUIRE_AUTH: "true",
+    };
+    const misconfigRes = await callWorker(misconfiguredEnv, "/api/characters");
+    expect(misconfigRes.status).toBe(503);
+
+    const authEnv: Env = {
+      ...createTestEnv(),
+      API_AUTH_TOKEN: "super-secret-token-123",
+      REQUIRE_AUTH: "true",
+      ASSETS: mockAssets,
+    };
+
+    // /health stays public and reports authRequired: true
+    const healthRes = await callWorker(authEnv, "/health");
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toMatchObject({
+      ok: true,
+      authRequired: true,
+    });
+
+    // Unauthenticated /api/* and /mcp are rejected with 401
+    const unauthApi = await callWorker(authEnv, "/api/characters");
+    expect(unauthApi.status).toBe(401);
+    expect(unauthApi.headers.get("WWW-Authenticate")).toBe("Bearer");
+    expect(unauthApi.headers.get("Access-Control-Allow-Origin")).toBe("*");
+
+    const wrongTokenMcp = await callWorker(authEnv, "/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    expect(wrongTokenMcp.status).toBe(401);
+
+    // Valid Bearer token succeeds
+    const authHeaders = {
+      Authorization: "Bearer super-secret-token-123",
+    };
+    const authedApi = await callWorker(authEnv, "/api/characters", {
+      headers: authHeaders,
+    });
+    expect(authedApi.status).toBe(200);
+
+    // /mcp GET -> 405, DELETE -> 204
+    const mcpGet = await callWorker(authEnv, "/mcp", {
+      method: "GET",
+      headers: authHeaders,
+    });
+    expect(mcpGet.status).toBe(405);
+    expect(mcpGet.headers.get("Allow")).toBe("POST, DELETE, OPTIONS");
+
+    const mcpDel = await callWorker(authEnv, "/mcp", {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    expect(mcpDel.status).toBe(204);
+
+    // Non-API/MCP routes fall back to ASSETS
+    const staticRes = await callWorker(authEnv, "/index.html");
+    expect(staticRes.status).toBe(200);
+    expect(await staticRes.text()).toBe("asset:/index.html");
+  });
+
+  it("prunes oldest revisions from D1 and R2 when exceeding MAX_REVISIONS_PER_ANIMATION", async () => {
+    const env: Env = {
+      ...createTestEnv(),
+      MAX_REVISIONS_PER_ANIMATION: "2",
+    };
+    const dragon = createSampleDragon();
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const createdRevs: Array<{ revisionId: string; r2SnapshotKey: string }> = [];
+    for (let i = 1; i <= 4; i++) {
+      const res = await callWorker(
+        env,
+        "/api/characters/enemy_dragon/animations/idle/snapshots",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: "human", note: `rev-${i}` }),
+        },
+      );
+      expect(res.status).toBe(201);
+      createdRevs.push(
+        (await res.json()) as { revisionId: string; r2SnapshotKey: string },
+      );
+    }
+
+    const listRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/idle/revisions",
+    );
+    const listJson = (await listRes.json()) as {
+      revisions: Array<{ id: string; note?: string }>;
+    };
+    expect(listJson.revisions).toHaveLength(2);
+    expect(listJson.revisions.map((r) => r.note)).toEqual(["rev-4", "rev-3"]);
+
+    // Pruned R2 objects should be deleted, kept ones remain
+    expect(await env.BUCKET.get(createdRevs[0].r2SnapshotKey)).toBeNull();
+    expect(await env.BUCKET.get(createdRevs[1].r2SnapshotKey)).toBeNull();
+    expect(await env.BUCKET.get(createdRevs[2].r2SnapshotKey)).not.toBeNull();
+    expect(await env.BUCKET.get(createdRevs[3].r2SnapshotKey)).not.toBeNull();
   });
 });

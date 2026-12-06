@@ -1,6 +1,10 @@
 import {
+  buildExportPayload,
+  buildMotionSummary,
   createEmptyAnimation,
   DEFAULT_TRANSFORM,
+  diffAnimations,
+  formatAnimationDiffSummary,
   upsertMeshKeyframeOffsets,
   type AnimationSpec,
   type BoneKeyframe,
@@ -15,7 +19,9 @@ import {
   createSnapshot,
   getAnimation,
   getCharacter,
+  getRevision,
   listCharacters,
+  listRevisions,
   putAnimation,
   type Env,
 } from "./storage";
@@ -234,6 +240,62 @@ const MCP_TOOLS = [
           },
         },
         replaceEvents: { type: "boolean" },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_revisions",
+    description:
+      "List saved revision snapshots (id, source, note, createdAt) for an animation, newest first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        limit: {
+          type: "number",
+          description: "Max number of revisions to return (default 20).",
+        },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_motion_diff",
+    description:
+      "Compare two animation states (default: latest AI snapshot vs current saved animation) and return structured diff + Markdown summary + human notes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        baseRevisionId: {
+          type: "string",
+          description:
+            "Optional baseline revision ID. Defaults to the latest 'ai' revision (or latest prior revision).",
+        },
+        targetRevisionId: {
+          type: "string",
+          description:
+            "Optional target revision ID. Defaults to the current saved animation.",
+        },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_export_payload",
+    description:
+      "Export full keshin-action-2d-v1 JSON payload and Markdown motion summary for game implementation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
       },
       required: ["characterId", "animationName"],
       additionalProperties: false,
@@ -758,6 +820,209 @@ async function handleSetAttackWindow(
   );
 }
 
+async function handleListRevisions(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const rawLimit = typeof args.limit === "number" ? args.limit : 20;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+    : 20;
+
+  const allRevisions = await listRevisions(env, characterId, animationName);
+  const revisions = allRevisions.slice(0, limit).map((r) => ({
+    id: r.id,
+    source: r.source,
+    ...(r.note ? { note: r.note } : {}),
+    createdAt: r.createdAt,
+  }));
+
+  const preview =
+    revisions
+      .map(
+        (r) =>
+          `${r.id} [${r.source}] ${r.createdAt}${r.note ? ` "${r.note}"` : ""}`,
+      )
+      .join("; ") || "none";
+
+  return toolSuccess(
+    `Listed ${revisions.length} revision(s) for ${characterId}/${animationName}: ${preview}.`,
+    {
+      characterId,
+      animationName,
+      totalCount: allRevisions.length,
+      revisions,
+    },
+  );
+}
+
+async function handleGetMotionDiff(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  const baseRevisionId =
+    typeof args.baseRevisionId === "string" && args.baseRevisionId.trim()
+      ? args.baseRevisionId.trim()
+      : undefined;
+  const targetRevisionId =
+    typeof args.targetRevisionId === "string" && args.targetRevisionId.trim()
+      ? args.targetRevisionId.trim()
+      : undefined;
+
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  let targetAnim: AnimationSpec;
+  let targetMeta: Record<string, unknown>;
+  let targetLabel: string;
+
+  if (targetRevisionId) {
+    const loadedTarget = await getRevision(env, targetRevisionId);
+    if (!loadedTarget) {
+      return toolError(`Target revision not found: ${targetRevisionId}`);
+    }
+    if (
+      loadedTarget.record.characterId !== characterId ||
+      loadedTarget.record.animationName !== animationName
+    ) {
+      return toolError(
+        `Target revision ${targetRevisionId} belongs to ${loadedTarget.record.characterId}/${loadedTarget.record.animationName}, not ${characterId}/${animationName}.`,
+      );
+    }
+    targetAnim = loadedTarget.animation;
+    targetMeta = {
+      kind: "revision",
+      id: loadedTarget.record.id,
+      source: loadedTarget.record.source,
+      ...(loadedTarget.record.note ? { note: loadedTarget.record.note } : {}),
+      createdAt: loadedTarget.record.createdAt,
+    };
+    targetLabel = `${loadedTarget.record.source}:${loadedTarget.record.id}`;
+  } else {
+    const current = await getAnimation(env, characterId, animationName);
+    if (!current) {
+      return toolError(`Animation not found: ${characterId}/${animationName}`);
+    }
+    targetAnim = current;
+    targetMeta = { kind: "current" };
+    targetLabel = "current";
+  }
+
+  const allRevisions = await listRevisions(env, characterId, animationName);
+  let chosenBaseId = baseRevisionId;
+
+  if (!chosenBaseId) {
+    const candidates = targetRevisionId
+      ? allRevisions.filter((r) => r.id !== targetRevisionId)
+      : allRevisions;
+    const aiRev = candidates.find((r) => r.source === "ai");
+    const fallbackRev = candidates[0];
+    chosenBaseId = aiRev?.id ?? fallbackRev?.id;
+  }
+
+  if (!chosenBaseId) {
+    return toolError(
+      `No baseline revision found for ${characterId}/${animationName}. Create a snapshot first using create_snapshot.`,
+    );
+  }
+
+  const loadedBase = await getRevision(env, chosenBaseId);
+  if (!loadedBase) {
+    return toolError(`Base revision not found: ${chosenBaseId}`);
+  }
+  if (
+    loadedBase.record.characterId !== characterId ||
+    loadedBase.record.animationName !== animationName
+  ) {
+    return toolError(
+      `Base revision ${chosenBaseId} belongs to ${loadedBase.record.characterId}/${loadedBase.record.animationName}, not ${characterId}/${animationName}.`,
+    );
+  }
+
+  const baseMeta = {
+    kind: "revision",
+    id: loadedBase.record.id,
+    source: loadedBase.record.source,
+    ...(loadedBase.record.note ? { note: loadedBase.record.note } : {}),
+    createdAt: loadedBase.record.createdAt,
+  };
+  const baseLabel = `${loadedBase.record.source}:${loadedBase.record.id}`;
+
+  const diff = diffAnimations(loadedBase.animation, targetAnim);
+  const humanNotes = allRevisions
+    .filter((r) => r.source === "human" && Boolean(r.note))
+    .slice(0, 5)
+    .map((r) => ({
+      id: r.id,
+      note: r.note as string,
+      createdAt: r.createdAt,
+    }));
+
+  let summary = formatAnimationDiffSummary(diff, {
+    characterId,
+    animationName,
+    baseLabel,
+    targetLabel,
+  });
+
+  if (humanNotes.length > 0) {
+    const notesBlock = humanNotes
+      .map((n) => `- [${n.createdAt}] (${n.id}): ${n.note}`)
+      .join("\n");
+    summary = `${summary}\n\n## Recent Human Notes\n${notesBlock}`;
+  }
+
+  return toolSuccess(summary, {
+    characterId,
+    animationName,
+    base: baseMeta,
+    target: targetMeta,
+    diff,
+    summary,
+    humanNotes,
+  });
+}
+
+async function handleGetExportPayload(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const character = await getCharacter(env, characterId);
+  if (!character) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const animation =
+    character.animations?.[animationName] ??
+    (await getAnimation(env, characterId, animationName));
+  if (!animation) {
+    return toolError(`Animation not found: ${characterId}/${animationName}`);
+  }
+
+  const payload = buildExportPayload(character, animationName, animation);
+  const summary = buildMotionSummary(character, animationName, animation);
+
+  return toolSuccess(summary, {
+    payload,
+    summary,
+  });
+}
+
 async function dispatchToolCall(
   env: Env,
   name: string,
@@ -778,6 +1043,12 @@ async function dispatchToolCall(
       return handleUpsertMeshKeyframes(env, args);
     case "set_attack_window":
       return handleSetAttackWindow(env, args);
+    case "list_revisions":
+      return handleListRevisions(env, args);
+    case "get_motion_diff":
+      return handleGetMotionDiff(env, args);
+    case "get_export_payload":
+      return handleGetExportPayload(env, args);
     default:
       return toolError(`Unknown MCP tool: ${name}`);
   }

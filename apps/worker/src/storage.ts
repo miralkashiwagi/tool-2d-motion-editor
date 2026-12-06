@@ -8,6 +8,11 @@ export interface Env {
   DB: D1Database;
   BUCKET: R2Bucket;
   DEFAULT_PROJECT_ID?: string;
+  API_AUTH_TOKEN?: string;
+  REQUIRE_AUTH?: string;
+  ALLOW_UNAUTHENTICATED?: string;
+  MAX_REVISIONS_PER_ANIMATION?: string;
+  ASSETS?: Fetcher;
 }
 
 export class StorageError extends Error {
@@ -100,6 +105,25 @@ function sanitizeSegment(segment: string): string {
 
 export function resolveDefaultProjectId(env: Env): string {
   return env.DEFAULT_PROJECT_ID?.trim() || "default";
+}
+
+export function resolveMaxRevisions(env: Env): number {
+  const raw = env.MAX_REVISIONS_PER_ANIMATION;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(1, Math.floor(parsed));
+    }
+  }
+  return 20;
+}
+
+let lastSnapshotMs = 0;
+
+function nextSnapshotTimestamp(): string {
+  const now = Date.now();
+  lastSnapshotMs = now > lastSnapshotMs ? now : lastSnapshotMs + 1;
+  return new Date(lastSnapshotMs).toISOString();
 }
 
 export function partAssetKey(
@@ -412,7 +436,7 @@ export async function createSnapshot(
   }
 
   const revisionId = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
+  const createdAt = nextSnapshotTimestamp();
   const r2SnapshotKey = revisionSnapshotKey(
     charRow.project_id,
     characterId,
@@ -439,11 +463,60 @@ export async function createSnapshot(
     )
     .run();
 
+  const maxRevisions = resolveMaxRevisions(env);
+  const existing = await listRevisions(env, characterId, animName);
+  const others = existing.filter((rev) => rev.id !== revisionId);
+  const toPrune = others.slice(Math.max(0, maxRevisions - 1));
+  for (const oldRev of toPrune) {
+    if (oldRev.r2SnapshotKey && typeof env.BUCKET.delete === "function") {
+      await env.BUCKET.delete(oldRev.r2SnapshotKey);
+    }
+    await env.DB.prepare("DELETE FROM revisions WHERE id = ?")
+      .bind(oldRev.id)
+      .run();
+  }
+
   return {
     revisionId,
     r2SnapshotKey,
     createdAt,
   };
+}
+
+export async function getRevision(
+  env: Env,
+  revisionId: string,
+): Promise<{ record: RevisionRecord; animation: AnimationSpec } | null> {
+  const row = await env.DB.prepare(
+    `SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at
+     FROM revisions
+     WHERE id = ?`,
+  )
+    .bind(revisionId)
+    .first<RevisionRow>();
+
+  if (!row) return null;
+
+  const obj = await env.BUCKET.get(row.r2_snapshot_key);
+  if (!obj) {
+    throw new StorageError(
+      404,
+      `Snapshot object missing in R2: ${row.r2_snapshot_key}`,
+    );
+  }
+
+  const animation = JSON.parse(await obj.text()) as AnimationSpec;
+  const record: RevisionRecord = {
+    id: row.id,
+    characterId: row.character_id,
+    animationName: row.animation_name,
+    source: row.source === "ai" ? "ai" : "human",
+    ...(row.note ? { note: row.note } : {}),
+    r2SnapshotKey: row.r2_snapshot_key,
+    createdAt: row.created_at,
+  };
+
+  return { record, animation };
 }
 
 export async function listRevisions(

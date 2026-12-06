@@ -6,7 +6,7 @@ import {
   type CharacterSpec,
   type PartSpec,
 } from "@motion-editor/shared";
-import { getAssetUrl, uploadCharacterZip } from "./api";
+import { fetchAssetObjectUrl, uploadCharacterZip } from "./api";
 import {
   getPartImage,
   getState,
@@ -220,7 +220,9 @@ export async function loadCharacterImagesFromWorker(
   const tasks = Object.entries(ch.parts ?? {}).map(async ([partId, part]) => {
     const id = part.id || partId;
     if (getPartImage(ch.id, id) || !part.r2Key) return;
-    const img = await loadImageElement(getAssetUrl(part.r2Key));
+    const objectUrl = await fetchAssetObjectUrl(part.r2Key);
+    if (!objectUrl) return;
+    const img = await loadImageElement(objectUrl);
     if (img) {
       setPartImage(ch.id, id, img);
       fillDimensionsFromImage(part, img);

@@ -21,14 +21,16 @@
           <button id="addAnimBtn">+ 新規アニメ</button>
         </div>
         <div class="header-group">
-          <span class="status-badge offline" id="workerStatusBadge" title="Worker API 接続ステータス">
+          <span class="status-badge offline clickable" id="workerStatusBadge" role="button" tabindex="0" title="クリックして接続設定を開く">
             ローカルモード
           </span>
+          <button id="connectionSettingsBtn">接続設定</button>
           <button id="importZipBtn" class="primary">ZIP 一括インポート</button>
           <input type="file" id="zipFileInput" accept=".zip,application/zip" hidden />
           <button id="exportJsonBtn">JSON＋要約 出力</button>
           <button id="importJsonBtn">JSON インポート</button>
           <button id="saveBtn">保存</button>
+          <button id="snapshotBtn" title="現在の調整内容を保存してAI比較用スナップショットを作成">AI用スナップショット</button>
         </div>
       </header>
 
@@ -161,6 +163,68 @@
         </div>
       </div>
     </dialog>
+
+    <!-- Worker 接続設定ダイアログ -->
+    <dialog id="connectionDialog" class="dialog-compact">
+      <div class="modal-head">
+        <span>Worker / Remote MCP 接続設定</span>
+        <button id="closeConnectionDialogBtn">✕</button>
+      </div>
+      <form id="connectionForm" class="modal-body">
+        <label class="field-label"
+          >API Base URL（空欄で同一オリジン）
+          <input
+            type="url"
+            id="connApiBaseInput"
+            placeholder="https://tool-2d-motion-editor-worker.your-subdomain.workers.dev"
+          />
+        </label>
+        <label class="field-label"
+          >Bearer Token（API_AUTH_TOKEN）
+          <input
+            type="password"
+            id="connTokenInput"
+            autocomplete="off"
+            placeholder="wrangler secret put API_AUTH_TOKEN で設定したトークン"
+          />
+        </label>
+        <div class="hint" id="connAuthHint">
+          トークンはブラウザの localStorage にのみ保存されます。
+        </div>
+        <div class="header-group" style="justify-content: flex-end">
+          <button type="button" id="cancelConnectionBtn">キャンセル</button>
+          <button type="submit" id="saveConnectionBtn" class="primary">保存して再接続</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- AI用スナップショット作成ダイアログ -->
+    <dialog id="snapshotDialog" class="dialog-compact">
+      <div class="modal-head">
+        <span>AI用スナップショット作成</span>
+        <button id="closeSnapshotDialogBtn">✕</button>
+      </div>
+      <form id="snapshotForm" class="modal-body">
+        <div class="hint" id="snapshotTargetInfo"></div>
+        <label class="field-label"
+          >変更メモ（AIへの伝達用・任意）
+          <input
+            type="text"
+            id="snapshotNoteInput"
+            placeholder="例: 攻撃発生を2F早めた・ヒットボックス拡大"
+          />
+        </label>
+        <div class="hint">
+          現在のキャラクター・アニメーションを Worker へ保存した後、<code>human</code> スナップショットを記録します。
+        </div>
+        <div class="header-group" style="justify-content: flex-end">
+          <button type="button" id="cancelSnapshotBtn">キャンセル</button>
+          <button type="submit" id="confirmSnapshotBtn" class="primary">保存してスナップショット作成</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toastBanner" class="toast-banner" hidden></div>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -230,6 +230,15 @@ function createMockD1(): D1Database {
 
     if (
       norm.startsWith(
+        "SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at FROM revisions WHERE id = ?",
+      )
+    ) {
+      const hit = revisions.get(String(params[0]));
+      return hit ? [hit] : [];
+    }
+
+    if (
+      norm.startsWith(
         "SELECT id, character_id, animation_name, r2_snapshot_key FROM revisions WHERE id = ?",
       )
     ) {
@@ -244,6 +253,11 @@ function createMockD1(): D1Database {
             },
           ]
         : [];
+    }
+
+    if (norm.startsWith("DELETE FROM revisions WHERE id = ?")) {
+      revisions.delete(String(params[0]));
+      return [];
     }
 
     throw new Error(`Mock D1 unsupported query: ${norm}`);
@@ -339,6 +353,12 @@ function createMockR2(): R2Bucket {
         json: async <T = unknown>() =>
           JSON.parse(new TextDecoder("utf-8").decode(copy)) as T,
       } as unknown as R2ObjectBody;
+    },
+    delete: async (keys: string | string[]) => {
+      const keyList = Array.isArray(keys) ? keys : [keys];
+      for (const k of keyList) {
+        store.delete(k);
+      }
     },
   } as unknown as R2Bucket;
 }

@@ -1,10 +1,13 @@
 import "./styles.css";
 import {
+  createAnimationSnapshot,
   fetchCharacter,
-  fetchCharacters,
+  fetchCharactersResult,
   fetchHealth,
+  getConnectionConfig,
   saveAnimation,
   saveCharacter,
+  setConnectionConfig,
   uploadPartAsset,
 } from "./api";
 import { initExporter, openExportDialog, openImportDialog } from "./exporter";
@@ -52,7 +55,9 @@ const zipFileInput = requireEl<HTMLInputElement>("zipFileInput");
 const exportJsonBtn = requireEl<HTMLButtonElement>("exportJsonBtn");
 const importJsonBtn = requireEl<HTMLButtonElement>("importJsonBtn");
 const saveBtn = requireEl<HTMLButtonElement>("saveBtn");
+const snapshotBtn = requireEl<HTMLButtonElement>("snapshotBtn");
 const workerStatusBadge = requireEl<HTMLElement>("workerStatusBadge");
+const connectionSettingsBtn = requireEl<HTMLButtonElement>("connectionSettingsBtn");
 
 const charArchetypeBadge = requireEl<HTMLElement>("charArchetypeBadge");
 const addBoneBtn = requireEl<HTMLButtonElement>("addBoneBtn");
@@ -100,6 +105,36 @@ const copyJsonBtn = requireEl<HTMLButtonElement>("copyJsonBtn");
 const downloadJsonBtn = requireEl<HTMLButtonElement>("downloadJsonBtn");
 const applyImportBtn = requireEl<HTMLButtonElement>("applyImportBtn");
 const closeIoDialogBtn = requireEl<HTMLButtonElement>("closeIoDialogBtn");
+
+const connectionDialog = requireEl<HTMLDialogElement>("connectionDialog");
+const closeConnectionDialogBtn = requireEl<HTMLButtonElement>("closeConnectionDialogBtn");
+const cancelConnectionBtn = requireEl<HTMLButtonElement>("cancelConnectionBtn");
+const connectionForm = requireEl<HTMLFormElement>("connectionForm");
+const connApiBaseInput = requireEl<HTMLInputElement>("connApiBaseInput");
+const connTokenInput = requireEl<HTMLInputElement>("connTokenInput");
+const connAuthHint = requireEl<HTMLElement>("connAuthHint");
+
+const snapshotDialog = requireEl<HTMLDialogElement>("snapshotDialog");
+const closeSnapshotDialogBtn = requireEl<HTMLButtonElement>("closeSnapshotDialogBtn");
+const cancelSnapshotBtn = requireEl<HTMLButtonElement>("cancelSnapshotBtn");
+const snapshotForm = requireEl<HTMLFormElement>("snapshotForm");
+const snapshotTargetInfo = requireEl<HTMLElement>("snapshotTargetInfo");
+const snapshotNoteInput = requireEl<HTMLInputElement>("snapshotNoteInput");
+
+const toastBanner = requireEl<HTMLElement>("toastBanner");
+let toastTimer: number | undefined;
+
+function showToast(message: string, isError = false): void {
+  toastBanner.textContent = message;
+  toastBanner.classList.toggle("error", isError);
+  toastBanner.hidden = false;
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastBanner.hidden = true;
+  }, 4500);
+}
 
 function syncSelectors(): void {
   const state = getState();
@@ -166,15 +201,29 @@ function handleStoreEvent(event: StoreEvent): void {
 }
 
 async function checkWorkerConnection(): Promise<void> {
-  const health = await fetchHealth(2000);
+  const health = await fetchHealth(2500);
   if (!health) {
     setSyncState(false, "local", "ローカルモード");
     return;
   }
 
+  const charsRes = await fetchCharactersResult();
+  if (!charsRes.ok) {
+    if (charsRes.status === 401) {
+      setSyncState(
+        true,
+        "error",
+        "認証が必要です（接続設定からトークンを入力）",
+      );
+    } else {
+      setSyncState(true, "error", charsRes.error ?? "Worker エラー");
+    }
+    return;
+  }
+
   setSyncState(true, "synced", "Worker接続中");
-  const remoteSummaries = await fetchCharacters();
-  if (!remoteSummaries || remoteSummaries.length === 0) {
+  const remoteSummaries = charsRes.data ?? [];
+  if (remoteSummaries.length === 0) {
     return;
   }
 
@@ -199,43 +248,149 @@ async function checkWorkerConnection(): Promise<void> {
   }
 }
 
-async function handleSave(): Promise<void> {
+async function syncCurrentToWorker(): Promise<{
+  ok: boolean;
+  savedLocal: boolean;
+  offline: boolean;
+  status?: number;
+  error?: string;
+}> {
   const savedLocal = saveToLocalStorage();
   const state = getState();
   const ch = getChar();
   const anim = getAnim(ch);
 
   if (!state.workerOnline) {
-    window.alert(
-      savedLocal
-        ? "ブラウザの localStorage に保存しました（オフライン／ローカルモード）。"
-        : "localStorage への保存に失敗しました。",
-    );
-    return;
+    return { ok: false, savedLocal, offline: true };
   }
 
   setSyncState(true, "syncing", "Worker へ保存中...");
   const charRes = await saveCharacter(ch);
-  let animOk = true;
-  let animErr = "";
+  if (!charRes.ok) {
+    const msg =
+      charRes.status === 401
+        ? "認証が必要です（接続設定からトークンを入力）"
+        : "Worker 同期エラー";
+    setSyncState(true, "error", msg);
+    return {
+      ok: false,
+      savedLocal,
+      offline: false,
+      status: charRes.status,
+      error: charRes.error,
+    };
+  }
 
-  if (charRes.ok && anim) {
+  if (anim) {
     const animRes = await saveAnimation(ch.id, state.activeAnimName, anim);
     if (!animRes.ok) {
-      animOk = false;
-      animErr = animRes.error ?? "animation save error";
+      const msg =
+        animRes.status === 401
+          ? "認証が必要です（接続設定からトークンを入力）"
+          : "Worker 同期エラー";
+      setSyncState(true, "error", msg);
+      return {
+        ok: false,
+        savedLocal,
+        offline: false,
+        status: animRes.status,
+        error: animRes.error,
+      };
     }
   }
 
-  if (charRes.ok && animOk) {
-    setSyncState(true, "synced", "Worker 同期済み");
-    window.alert("ローカル保存および Worker への同期が完了しました。");
+  setSyncState(true, "synced", "Worker 同期済み");
+  return { ok: true, savedLocal, offline: false };
+}
+
+async function handleSave(): Promise<void> {
+  const res = await syncCurrentToWorker();
+  if (res.offline) {
+    showToast(
+      res.savedLocal
+        ? "ブラウザの localStorage に保存しました（ローカルモード）。"
+        : "localStorage への保存に失敗しました。",
+      !res.savedLocal,
+    );
+    return;
+  }
+
+  if (res.ok) {
+    showToast("ローカル保存および Worker への同期が完了しました。");
   } else {
-    setSyncState(true, "error", "Worker 同期エラー");
-    window.alert(
-      `ローカル保存は完了しましたが、Worker 同期に失敗しました: ${charRes.error || animErr}`,
+    showToast(
+      `ローカル保存は完了しましたが、Worker 同期に失敗しました: ${res.error ?? "unknown error"}`,
+      true,
     );
   }
+}
+
+function openConnectionDialog(): void {
+  const cfg = getConnectionConfig();
+  connApiBaseInput.value = cfg.apiBaseUrl;
+  connTokenInput.value = cfg.authToken;
+  connAuthHint.textContent = cfg.authToken
+    ? "Bearer トークン設定済み（変更する場合は新しい値を入力してください）。"
+    : "API_AUTH_TOKEN が有効な Worker に接続する場合は Bearer トークンを入力してください。";
+  connectionDialog.showModal();
+}
+
+function openSnapshotDialog(): void {
+  const state = getState();
+  const ch = getChar();
+  const anim = getAnim(ch);
+  if (!anim) {
+    showToast("スナップショット対象のアニメーションがありません。", true);
+    return;
+  }
+  if (!state.workerOnline) {
+    showToast(
+      "Worker に接続されていないためスナップショットを作成できません（接続設定を確認してください）。",
+      true,
+    );
+    return;
+  }
+  snapshotTargetInfo.textContent = `対象: ${ch.name} (${ch.id}) / ${state.activeAnimName}`;
+  snapshotNoteInput.value = "";
+  snapshotDialog.showModal();
+}
+
+async function handleCreateHumanSnapshot(note: string): Promise<void> {
+  const syncRes = await syncCurrentToWorker();
+  if (!syncRes.ok) {
+    showToast(
+      `保存に失敗したためスナップショットを作成できませんでした: ${syncRes.error ?? "offline"}`,
+      true,
+    );
+    return;
+  }
+
+  const state = getState();
+  const ch = getChar();
+  setSyncState(true, "syncing", "スナップショット作成中...");
+  const snapRes = await createAnimationSnapshot(
+    ch.id,
+    state.activeAnimName,
+    "human",
+    note,
+  );
+  if (!snapRes.ok || !snapRes.data) {
+    const msg =
+      snapRes.status === 401
+        ? "認証が必要です（接続設定からトークンを入力）"
+        : "スナップショット作成エラー";
+    setSyncState(true, "error", msg);
+    showToast(
+      `スナップショット作成に失敗しました: ${snapRes.error ?? "unknown error"}`,
+      true,
+    );
+    return;
+  }
+
+  setSyncState(true, "synced", "AI用スナップショット作成済み");
+  showToast(
+    `AI用スナップショットを作成しました (${snapRes.data.revisionId.slice(0, 8)})`,
+  );
 }
 
 initViewport(stageCanvas, viewportHudBadge);
@@ -341,6 +496,46 @@ exportJsonBtn.addEventListener("click", openExportDialog);
 importJsonBtn.addEventListener("click", openImportDialog);
 saveBtn.addEventListener("click", () => {
   void handleSave();
+});
+snapshotBtn.addEventListener("click", openSnapshotDialog);
+connectionSettingsBtn.addEventListener("click", openConnectionDialog);
+workerStatusBadge.addEventListener("click", openConnectionDialog);
+workerStatusBadge.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    openConnectionDialog();
+  }
+});
+
+closeConnectionDialogBtn.addEventListener("click", () => connectionDialog.close());
+cancelConnectionBtn.addEventListener("click", () => connectionDialog.close());
+connectionForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  setConnectionConfig({
+    apiBaseUrl: connApiBaseInput.value,
+    authToken: connTokenInput.value,
+  });
+  connectionDialog.close();
+  setSyncState(false, "syncing", "再接続中...");
+  void checkWorkerConnection().then(() => {
+    const st = getState();
+    if (st.workerOnline && st.syncStatus === "synced") {
+      showToast("Worker へ接続しました。");
+    } else if (st.syncStatus === "error") {
+      showToast(st.syncMessage, true);
+    } else {
+      showToast("Worker に接続できませんでした（ローカルモード）。", true);
+    }
+  });
+});
+
+closeSnapshotDialogBtn.addEventListener("click", () => snapshotDialog.close());
+cancelSnapshotBtn.addEventListener("click", () => snapshotDialog.close());
+snapshotForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const note = snapshotNoteInput.value;
+  snapshotDialog.close();
+  void handleCreateHumanSnapshot(note);
 });
 
 addBoneBtn.addEventListener("click", () => {

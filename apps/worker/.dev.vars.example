@@ -1,0 +1,9 @@
+# Copy this file to apps/worker/.dev.vars for `wrangler dev`
+API_AUTH_TOKEN=dev-local-token
+
+# Uncomment to allow passwordless local dev when API_AUTH_TOKEN is unset:
+# REQUIRE_AUTH=false
+# ALLOW_UNAUTHENTICATED=true
+
+# Optional: override max revision snapshots kept per animation (default: 20)
+# MAX_REVISIONS_PER_ANIMATION=20

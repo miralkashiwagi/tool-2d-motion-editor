@@ -290,6 +290,14 @@ label.inline {
   color: var(--muted);
 }
 
+.status-badge.clickable {
+  cursor: pointer;
+}
+
+.status-badge.clickable:hover {
+  border-color: var(--accent);
+}
+
 .status-badge.online {
   background: rgba(52, 211, 153, 0.14);
   border-color: rgba(52, 211, 153, 0.5);
@@ -555,4 +563,29 @@ textarea.code-area {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
+}
+
+dialog.dialog-compact {
+  width: min(480px, 92vw);
+}
+
+.toast-banner {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  max-width: 420px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--accent-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.toast-banner.error {
+  border-color: var(--danger);
+  color: #fecaca;
 }

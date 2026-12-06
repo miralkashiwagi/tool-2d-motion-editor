@@ -1,4 +1,5 @@
 import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
+import { authorizeRequest } from "./auth";
 import { handleMcpRequest } from "./mcp";
 import {
   createSnapshot,
@@ -24,7 +25,7 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, x-asset-key, Mcp-Session-Id",
+    "Content-Type, Authorization, x-asset-key, Mcp-Session-Id, Mcp-Protocol-Version",
 };
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -77,11 +78,32 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     return jsonResponse({
       ok: true,
       service: "tool-2d-motion-editor-worker",
+      authRequired: Boolean(env.API_AUTH_TOKEN?.trim()),
     });
   }
 
-  if (method === "POST" && pathname === "/mcp") {
-    return handleMcpRequest(request, env, CORS_HEADERS);
+  if (pathname === "/mcp" || pathname.startsWith("/api/")) {
+    const authError = await authorizeRequest(request, env, CORS_HEADERS);
+    if (authError) return authError;
+  }
+
+  if (pathname === "/mcp") {
+    if (method === "POST") {
+      return handleMcpRequest(request, env, CORS_HEADERS);
+    }
+    if (method === "GET") {
+      return new Response(JSON.stringify({ error: "Method Not Allowed" }), {
+        status: 405,
+        headers: {
+          ...CORS_HEADERS,
+          Allow: "POST, DELETE, OPTIONS",
+          "Content-Type": "application/json",
+        },
+      });
+    }
+    if (method === "DELETE") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
   }
 
   if (method === "POST" && pathname === "/api/characters/import-zip") {
@@ -292,6 +314,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
       const character = await upsertCharacter(env, { ...body, id: charId });
       return jsonResponse({ character });
     }
+  }
+
+  if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
+    return env.ASSETS.fetch(request);
   }
 
   return jsonResponse({ error: `Not Found: ${method} ${pathname}` }, 404);

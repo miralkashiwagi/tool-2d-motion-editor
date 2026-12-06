@@ -2,6 +2,16 @@ name = "tool-2d-motion-editor-worker"
 main = "src/index.ts"
 compatibility_date = "2025-05-01"
 
+[vars]
+REQUIRE_AUTH = "true"
+MAX_REVISIONS_PER_ANIMATION = "20"
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/mcp", "/health"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "motion-editor-db"
