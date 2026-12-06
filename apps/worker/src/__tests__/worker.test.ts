@@ -1,0 +1,970 @@
+import {
+  createEmptyAnimation,
+  createZipArchive,
+  DEFAULT_TRANSFORM,
+  evalBoxesAtFrame,
+  evalEventsAtFrame,
+  type AnimationSpec,
+  type CharacterSpec,
+} from "@motion-editor/shared";
+import { describe, expect, it } from "vitest";
+import worker, { type Env } from "../index";
+
+interface MockProjectRow {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MockCharacterRow {
+  id: string;
+  project_id: string;
+  name: string;
+  archetype_hint: string | null;
+  rig_json: string;
+  updated_at: string;
+}
+
+interface MockAnimationRow {
+  id: string;
+  character_id: string;
+  name: string;
+  r2_key: string;
+  updated_at: string;
+}
+
+interface MockRevisionRow {
+  id: string;
+  character_id: string;
+  animation_name: string;
+  source: string;
+  note: string | null;
+  r2_snapshot_key: string;
+  created_at: string;
+}
+
+function createMockD1(): D1Database {
+  const projects = new Map<string, MockProjectRow>();
+  const characters = new Map<string, MockCharacterRow>();
+  const animations = new Map<string, MockAnimationRow>();
+  const revisions = new Map<string, MockRevisionRow>();
+
+  const executeQuery = (sql: string, params: unknown[]) => {
+    const norm = sql.replace(/\s+/g, " ").trim();
+
+    if (
+      norm.startsWith(
+        "SELECT id, name, created_at, updated_at FROM projects WHERE id = ?",
+      )
+    ) {
+      const hit = projects.get(String(params[0]));
+      return hit ? [hit] : [];
+    }
+
+    if (
+      norm.startsWith(
+        "INSERT INTO projects (id, name, created_at, updated_at) VALUES",
+      )
+    ) {
+      const [id, name, created_at, updated_at] = params as [
+        string,
+        string,
+        string,
+        string,
+      ];
+      projects.set(id, { id, name, created_at, updated_at });
+      return [];
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT id, project_id, name, archetype_hint, updated_at FROM characters ORDER BY updated_at DESC",
+      )
+    ) {
+      return [...characters.values()]
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+        .map(({ rig_json: _ignored, ...rest }) => rest);
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT character_id, name FROM animations ORDER BY name ASC",
+      )
+    ) {
+      return [...animations.values()]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((a) => ({ character_id: a.character_id, name: a.name }));
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT id, project_id, name, archetype_hint, rig_json, updated_at FROM characters WHERE id = ?",
+      )
+    ) {
+      const hit = characters.get(String(params[0]));
+      return hit ? [hit] : [];
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT name, r2_key FROM animations WHERE character_id = ? ORDER BY name ASC",
+      )
+    ) {
+      const charId = String(params[0]);
+      return [...animations.values()]
+        .filter((a) => a.character_id === charId)
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((a) => ({ name: a.name, r2_key: a.r2_key }));
+    }
+
+    if (norm.startsWith("INSERT INTO characters")) {
+      const [id, project_id, name, archetype_hint, rig_json, updated_at] =
+        params as [
+          string,
+          string,
+          string,
+          string | null,
+          string,
+          string,
+        ];
+      characters.set(id, {
+        id,
+        project_id,
+        name,
+        archetype_hint,
+        rig_json,
+        updated_at,
+      });
+      return [];
+    }
+
+    if (norm.startsWith("INSERT INTO animations")) {
+      const [id, character_id, name, r2_key, updated_at] = params as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+      animations.set(`${character_id}\0${name}`, {
+        id,
+        character_id,
+        name,
+        r2_key,
+        updated_at,
+      });
+      return [];
+    }
+
+    if (norm.startsWith("UPDATE characters SET updated_at = ? WHERE id = ?")) {
+      const [updated_at, id] = params as [string, string];
+      const existing = characters.get(id);
+      if (existing) {
+        existing.updated_at = updated_at;
+      }
+      return [];
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT r2_key FROM animations WHERE character_id = ? AND name = ?",
+      )
+    ) {
+      const hit = animations.get(`${String(params[0])}\0${String(params[1])}`);
+      return hit ? [{ r2_key: hit.r2_key }] : [];
+    }
+
+    if (norm.startsWith("SELECT project_id FROM characters WHERE id = ?")) {
+      const hit = characters.get(String(params[0]));
+      return hit ? [{ project_id: hit.project_id }] : [];
+    }
+
+    if (norm.startsWith("INSERT INTO revisions")) {
+      const [
+        id,
+        character_id,
+        animation_name,
+        source,
+        note,
+        r2_snapshot_key,
+        created_at,
+      ] = params as [
+        string,
+        string,
+        string,
+        string,
+        string | null,
+        string,
+        string,
+      ];
+      revisions.set(id, {
+        id,
+        character_id,
+        animation_name,
+        source,
+        note,
+        r2_snapshot_key,
+        created_at,
+      });
+      return [];
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at FROM revisions WHERE character_id = ? AND animation_name = ? ORDER BY created_at DESC",
+      )
+    ) {
+      const [character_id, animation_name] = params as [string, string];
+      return [...revisions.values()]
+        .filter(
+          (r) =>
+            r.character_id === character_id &&
+            r.animation_name === animation_name,
+        )
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    }
+
+    if (
+      norm.startsWith(
+        "SELECT id, character_id, animation_name, r2_snapshot_key FROM revisions WHERE id = ?",
+      )
+    ) {
+      const hit = revisions.get(String(params[0]));
+      return hit
+        ? [
+            {
+              id: hit.id,
+              character_id: hit.character_id,
+              animation_name: hit.animation_name,
+              r2_snapshot_key: hit.r2_snapshot_key,
+            },
+          ]
+        : [];
+    }
+
+    throw new Error(`Mock D1 unsupported query: ${norm}`);
+  };
+
+  const makeStatement = (sql: string, bound: unknown[] = []): D1PreparedStatement =>
+    ({
+      bind: (...params: unknown[]) => makeStatement(sql, params),
+      first: async <T = unknown>() => {
+        const rows = executeQuery(sql, bound);
+        return (rows[0] ?? null) as T | null;
+      },
+      all: async <T = unknown>() => {
+        const rows = executeQuery(sql, bound);
+        return {
+          results: rows as T[],
+          success: true,
+          meta: {},
+        } as unknown as D1Result<T>;
+      },
+      run: async () => {
+        executeQuery(sql, bound);
+        return {
+          results: [],
+          success: true,
+          meta: {},
+        } as unknown as D1Result;
+      },
+    }) as unknown as D1PreparedStatement;
+
+  return {
+    prepare: (sql: string) => makeStatement(sql),
+  } as unknown as D1Database;
+}
+
+interface StoredR2Entry {
+  bytes: Uint8Array;
+  httpMetadata?: R2HTTPMetadata;
+  etag: string;
+}
+
+function createMockR2(): R2Bucket {
+  const store = new Map<string, StoredR2Entry>();
+
+  const toBytes = async (
+    value: ArrayBuffer | ArrayBufferView | string | ReadableStream | Blob | null,
+  ): Promise<Uint8Array> => {
+    if (value === null) return new Uint8Array(0);
+    if (typeof value === "string") return new TextEncoder().encode(value);
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    if (value instanceof Blob) {
+      return new Uint8Array(await value.arrayBuffer());
+    }
+    return new Uint8Array(await new Response(value).arrayBuffer());
+  };
+
+  return {
+    put: async (
+      key: string,
+      value: ArrayBuffer | ArrayBufferView | string | ReadableStream | Blob | null,
+      options?: R2PutOptions,
+    ) => {
+      const bytes = await toBytes(value);
+      const etag = `etag-${bytes.byteLength}`;
+      const httpMetadata =
+        options?.httpMetadata && !(options.httpMetadata instanceof Headers)
+          ? options.httpMetadata
+          : undefined;
+      store.set(key, { bytes, httpMetadata, etag });
+      return {
+        key,
+        size: bytes.byteLength,
+        etag,
+        httpEtag: etag,
+        httpMetadata,
+      } as unknown as R2Object;
+    },
+    get: async (key: string) => {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const copy = new Uint8Array(entry.bytes);
+      return {
+        key,
+        size: entry.bytes.byteLength,
+        etag: entry.etag,
+        httpEtag: entry.etag,
+        httpMetadata: entry.httpMetadata ?? {},
+        arrayBuffer: async () => copy.buffer.slice(0),
+        text: async () => new TextDecoder("utf-8").decode(copy),
+        json: async <T = unknown>() =>
+          JSON.parse(new TextDecoder("utf-8").decode(copy)) as T,
+      } as unknown as R2ObjectBody;
+    },
+  } as unknown as R2Bucket;
+}
+
+function createTestEnv(): Env {
+  return {
+    DB: createMockD1(),
+    BUCKET: createMockR2(),
+    DEFAULT_PROJECT_ID: "proj_test",
+  };
+}
+
+const mockCtx = {
+  waitUntil: () => {},
+  passThroughOnException: () => {},
+} as unknown as ExecutionContext;
+
+async function callWorker(
+  env: Env,
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const req = new Request(`https://worker.test${path}`, init);
+  return worker.fetch(req, env, mockCtx);
+}
+
+function createSampleDragon(): CharacterSpec {
+  return {
+    id: "enemy_dragon",
+    name: "Crimson Wyvern",
+    archetypeHint: "dragon_wyvern",
+    notes: "Winged boss with tail sweep",
+    fps: 60,
+    facing: "right",
+    parts: {
+      body: {
+        id: "body",
+        name: "Dragon Body",
+        file: "parts/dragon_body.svg",
+        w: 120,
+        h: 90,
+        pivotX: 0.5,
+        pivotY: 0.5,
+        meshCols: 4,
+        meshRows: 4,
+      },
+      wing_front: {
+        id: "wing_front",
+        name: "Front Wing",
+        file: "parts/dragon_wing_front.svg",
+        w: 140,
+        h: 100,
+        pivotX: 0.2,
+        pivotY: 0.5,
+        meshCols: 4,
+        meshRows: 4,
+      },
+    },
+    bones: [
+      {
+        id: "root",
+        role: "root",
+        parentId: null,
+        length: 0,
+        bindPose: { ...DEFAULT_TRANSFORM },
+      },
+      {
+        id: "wing",
+        role: "wing",
+        parentId: "root",
+        length: 70,
+        notes: "Main flapping wing",
+        bindPose: { x: 10, y: 20, rot: -15, sx: 1, sy: 1 },
+      },
+    ],
+    slots: [
+      {
+        id: "slot_body",
+        boneId: "root",
+        partId: "body",
+        zOrder: 10,
+        visible: true,
+      },
+      {
+        id: "slot_wing",
+        boneId: "wing",
+        partId: "wing_front",
+        zOrder: 20,
+        visible: true,
+        tags: ["wing", "front"],
+      },
+    ],
+    animations: {
+      idle: createEmptyAnimation(40, true),
+    },
+  };
+}
+
+describe("apps/worker REST API, ZIP import, and remote MCP", () => {
+  it("responds to GET /health and CORS OPTIONS", async () => {
+    const env = createTestEnv();
+    const healthRes = await callWorker(env, "/health");
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    const healthJson = (await healthRes.json()) as { ok: boolean };
+    expect(healthJson.ok).toBe(true);
+
+    const optRes = await callWorker(env, "/api/characters", {
+      method: "OPTIONS",
+    });
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get("Access-Control-Allow-Methods")).toContain("PUT");
+  });
+
+  it("supports character CRUD, animation PUT/GET, and snapshots/restore", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+
+    const createRes = await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { character: CharacterSpec };
+    expect(created.character.id).toBe("enemy_dragon");
+    expect(created.character.projectId).toBe("proj_test");
+
+    const listRes = await callWorker(env, "/api/characters");
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      characters: Array<{ id: string; animationNames: string[] }>;
+    };
+    expect(listBody.characters).toHaveLength(1);
+    expect(listBody.characters[0].animationNames).toEqual(["idle"]);
+
+    const getRes = await callWorker(env, "/api/characters/enemy_dragon");
+    expect(getRes.status).toBe(200);
+    const fetched = (await getRes.json()) as { character: CharacterSpec };
+    expect(fetched.character.bones).toHaveLength(2);
+    expect(fetched.character.animations.idle.durationFrames).toBe(40);
+
+    const updatedRig: CharacterSpec = {
+      ...fetched.character,
+      notes: "Updated wyvern notes",
+      animations: {},
+    };
+    const putCharRes = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updatedRig),
+    });
+    expect(putCharRes.status).toBe(200);
+    const putCharJson = (await putCharRes.json()) as {
+      character: CharacterSpec;
+    };
+    expect(putCharJson.character.notes).toBe("Updated wyvern notes");
+    expect(putCharJson.character.animations.idle).toBeDefined();
+
+    const attackAnim: AnimationSpec = {
+      durationFrames: 30,
+      loop: false,
+      phases: [
+        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 9 },
+        { name: "active", label: "発生", startFrame: 10, endFrame: 16 },
+        { name: "recovery", label: "硬直", startFrame: 17, endFrame: 29 },
+      ],
+      boneTracks: {
+        wing: [{ frame: 0, x: 10, y: 20, rot: -45, sx: 1, sy: 1 }],
+      },
+      meshTracks: {},
+      slotOrderTracks: {},
+      boxes: [],
+      events: [],
+    };
+    const putAnimRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/attack",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(attackAnim),
+      },
+    );
+    expect(putAnimRes.status).toBe(200);
+
+    const getAnimRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/attack",
+    );
+    expect(getAnimRes.status).toBe(200);
+    const getAnimJson = (await getAnimRes.json()) as {
+      animation: AnimationSpec;
+    };
+    expect(getAnimJson.animation.boneTracks.wing[0].rot).toBe(-45);
+
+    const snapRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/attack/snapshots",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "human", note: "Before AI edit" }),
+      },
+    );
+    expect(snapRes.status).toBe(201);
+    const snapJson = (await snapRes.json()) as {
+      revisionId: string;
+      r2SnapshotKey: string;
+    };
+    expect(snapJson.revisionId).toBeTruthy();
+
+    const editedAnim: AnimationSpec = {
+      ...attackAnim,
+      boneTracks: {
+        wing: [{ frame: 0, x: 10, y: 20, rot: 90, sx: 1, sy: 1 }],
+      },
+    };
+    await callWorker(env, "/api/characters/enemy_dragon/animations/attack", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(editedAnim),
+    });
+
+    const revListRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/attack/revisions",
+    );
+    expect(revListRes.status).toBe(200);
+    const revListJson = (await revListRes.json()) as {
+      revisions: Array<{ id: string; note?: string; source: string }>;
+    };
+    expect(revListJson.revisions).toHaveLength(1);
+    expect(revListJson.revisions[0].id).toBe(snapJson.revisionId);
+    expect(revListJson.revisions[0].note).toBe("Before AI edit");
+
+    const restoreRes = await callWorker(
+      env,
+      `/api/revisions/${snapJson.revisionId}/restore`,
+      { method: "POST" },
+    );
+    expect(restoreRes.status).toBe(200);
+    const restored = (await restoreRes.json()) as { animation: AnimationSpec };
+    expect(restored.animation.boneTracks.wing[0].rot).toBe(-45);
+
+    const afterRestoreRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/attack",
+    );
+    const afterRestoreJson = (await afterRestoreRes.json()) as {
+      animation: AnimationSpec;
+    };
+    expect(afterRestoreJson.animation.boneTracks.wing[0].rot).toBe(-45);
+  });
+
+  it("uploads and retrieves assets via /api/assets", async () => {
+    const env = createTestEnv();
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"></svg>';
+    const key = "projects/proj_test/characters/slime/parts/slime_core.svg";
+
+    const uploadRes = await callWorker(env, "/api/assets", {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/svg+xml",
+        "x-asset-key": key,
+      },
+      body: svg,
+    });
+    expect(uploadRes.status).toBe(201);
+    const uploadJson = (await uploadRes.json()) as {
+      key: string;
+      contentType: string;
+    };
+    expect(uploadJson.key).toBe(key);
+
+    const fetchRes = await callWorker(env, `/api/assets/${key}`);
+    expect(fetchRes.status).toBe(200);
+    expect(fetchRes.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(await fetchRes.text()).toBe(svg);
+
+    const encodedRes = await callWorker(
+      env,
+      `/api/assets/${encodeURIComponent(key)}`,
+    );
+    expect(encodedRes.status).toBe(200);
+    expect(await encodedRes.text()).toBe(svg);
+
+    const formData = new FormData();
+    formData.append(
+      "file",
+      new Blob([svg], { type: "image/svg+xml" }),
+      "tentacle.svg",
+    );
+    formData.append("characterId", "mimic");
+    const mpRes = await callWorker(env, "/api/assets", {
+      method: "POST",
+      body: formData,
+    });
+    expect(mpRes.status).toBe(201);
+    const mpJson = (await mpRes.json()) as { key: string };
+    expect(mpJson.key).toBe(
+      "projects/proj_test/characters/mimic/parts/tentacle.svg",
+    );
+    const mpGet = await callWorker(env, `/api/assets/${mpJson.key}`);
+    expect(mpGet.status).toBe(200);
+    expect(await mpGet.text()).toBe(svg);
+  });
+
+  it("imports a character ZIP archive, uploads part assets to R2, and serves them", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    const bodySvg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="120" height="90"/></svg>';
+    const wingSvg = '<svg xmlns="http://www.w3.org/2000/svg"><polygon points="0,0 140,40 20,100"/></svg>';
+
+    const zipBytes = createZipArchive([
+      { path: "character.json", data: JSON.stringify(dragon) },
+      { path: "parts/dragon_body.svg", data: bodySvg },
+      { path: "parts/dragon_wing_front.svg", data: wingSvg },
+    ]);
+
+    const formData = new FormData();
+    formData.append(
+      "file",
+      new Blob([new Uint8Array(zipBytes)], { type: "application/zip" }),
+      "enemy_dragon.zip",
+    );
+
+    const importRes = await callWorker(env, "/api/characters/import-zip", {
+      method: "POST",
+      body: formData,
+    });
+    expect(importRes.status).toBe(201);
+
+    const importJson = (await importRes.json()) as {
+      character: CharacterSpec;
+      uploadedAssets: Array<{ partId: string; r2Key: string }>;
+      warnings: string[];
+    };
+    expect(importJson.warnings).toEqual([]);
+    expect(importJson.uploadedAssets).toHaveLength(2);
+
+    const wingR2Key = importJson.character.parts.wing_front.r2Key;
+    expect(wingR2Key).toBe(
+      "projects/proj_test/characters/enemy_dragon/parts/dragon_wing_front.svg",
+    );
+
+    const assetRes = await callWorker(env, `/api/assets/${wingR2Key}`);
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(await assetRes.text()).toBe(wingSvg);
+
+    // Also verify raw binary ZIP import with { character, animationName, animation } wrapper and missing part warning
+    const slime: CharacterSpec = {
+      id: "enemy_slime",
+      name: "Acid Slime",
+      archetypeHint: "slime",
+      fps: 60,
+      facing: "right",
+      parts: {
+        body: {
+          id: "body",
+          name: "Slime Body",
+          w: 64,
+          h: 48,
+          pivotX: 0.5,
+          pivotY: 0.8,
+          meshCols: 4,
+          meshRows: 4,
+        },
+        missing_part: {
+          id: "missing_part",
+          name: "Missing Part",
+          file: "parts/missing.png",
+          w: 16,
+          h: 16,
+          pivotX: 0.5,
+          pivotY: 0.5,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      bones: [
+        {
+          id: "root",
+          role: "core",
+          parentId: null,
+          length: 0,
+          bindPose: { ...DEFAULT_TRANSFORM },
+        },
+      ],
+      slots: [
+        {
+          id: "slot_body",
+          boneId: "root",
+          partId: "body",
+          zOrder: 1,
+          visible: true,
+        },
+      ],
+      animations: {},
+    };
+    const wrapperZip = createZipArchive([
+      {
+        path: "slime_pack/character.json",
+        data: JSON.stringify({
+          character: slime,
+          animationName: "bounce",
+          animation: createEmptyAnimation(24, true),
+        }),
+      },
+      {
+        path: "slime_pack/parts/body.png",
+        data: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      },
+    ]);
+
+    const rawImportRes = await callWorker(
+      env,
+      "/api/characters/import-zip?projectId=proj_custom",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: new Uint8Array(wrapperZip),
+      },
+    );
+    expect(rawImportRes.status).toBe(201);
+    const rawImportJson = (await rawImportRes.json()) as {
+      character: CharacterSpec;
+      uploadedAssets: Array<{ partId: string; r2Key: string; contentType: string }>;
+      warnings: string[];
+    };
+    expect(rawImportJson.character.projectId).toBe("proj_custom");
+    expect(rawImportJson.character.animations.bounce.durationFrames).toBe(24);
+    expect(rawImportJson.uploadedAssets).toHaveLength(1);
+    expect(rawImportJson.uploadedAssets[0].contentType).toBe("image/png");
+    expect(rawImportJson.uploadedAssets[0].r2Key).toBe(
+      "projects/proj_custom/characters/enemy_slime/parts/body.png",
+    );
+    expect(rawImportJson.warnings).toHaveLength(1);
+    expect(rawImportJson.warnings[0]).toContain("missing_part");
+  });
+
+  it("handles MCP JSON-RPC initialize, tools/list, and all 7 MCP tools", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const mcpCall = async (method: string, params?: unknown, id: number | null = 1) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          ...(id !== null ? { id } : {}),
+          method,
+          ...(params !== undefined ? { params } : {}),
+        }),
+      });
+      return res;
+    };
+
+    const initRes = await mcpCall("initialize", {
+      protocolVersion: "2024-11-05",
+      clientInfo: { name: "test-client", version: "1.0.0" },
+    });
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as {
+      result: { serverInfo: { name: string }; capabilities: { tools: object } };
+    };
+    expect(initJson.result.serverInfo.name).toBe("tool-2d-motion-editor-mcp");
+
+    const notifRes = await mcpCall("notifications/initialized", {}, null);
+    expect(notifRes.status).toBe(202);
+
+    const listToolsRes = await mcpCall("tools/list");
+    const listToolsJson = (await listToolsRes.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    const toolNames = listToolsJson.result.tools.map((t) => t.name);
+    expect(toolNames).toEqual([
+      "list_characters",
+      "get_character_rig",
+      "get_animation",
+      "create_snapshot",
+      "upsert_bone_keyframes",
+      "upsert_mesh_keyframes",
+      "set_attack_window",
+    ]);
+
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await mcpCall("tools/call", { name, arguments: args });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+      expect(json.result.isError).not.toBe(true);
+      expect(json.result.content[0].type).toBe("text");
+      expect(json.result.content[0].text.length).toBeGreaterThan(0);
+      return json.result;
+    };
+
+    const listChars = await callTool("list_characters", {});
+    expect(
+      (listChars.structuredContent.characters as Array<{ id: string }>)[0].id,
+    ).toBe("enemy_dragon");
+
+    const rigRes = await callTool("get_character_rig", {
+      characterId: "enemy_dragon",
+    });
+    expect((rigRes.structuredContent.bones as unknown[]).length).toBe(2);
+    expect((rigRes.structuredContent.slots as unknown[]).length).toBe(2);
+
+    const animRes = await callTool("get_animation", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+    });
+    expect(animRes.structuredContent.durationFrames).toBe(40);
+
+    const snapRes = await callTool("create_snapshot", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      source: "ai",
+      note: "MCP pre-edit backup",
+    });
+    expect(typeof snapRes.structuredContent.revisionId).toBe("string");
+
+    const boneUpsert = await callTool("upsert_bone_keyframes", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      keyframes: [
+        { boneId: "wing", frame: 10, rot: -55, ease: "cubic-out" },
+        { boneId: "nonexistent_arm", frame: 10, rot: 45 },
+      ],
+    });
+    expect(boneUpsert.structuredContent.updatedCount).toBe(1);
+    expect(boneUpsert.structuredContent.skippedCount).toBe(1);
+    expect((boneUpsert.structuredContent.warnings as string[])[0]).toContain(
+      "nonexistent_arm",
+    );
+    const wingKeys = (
+      boneUpsert.structuredContent.boneTracks as Record<
+        string,
+        Array<{ frame: number; rot: number; _aiEdited?: boolean }>
+      >
+    ).wing;
+    expect(wingKeys[0].rot).toBe(-55);
+    expect(wingKeys[0]._aiEdited).toBe(true);
+
+    const meshUpsert = await callTool("upsert_mesh_keyframes", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      keyframes: [
+        {
+          slotId: "slot_wing",
+          frame: 12,
+          ease: "cubic-in-out",
+          offsets: [{ c: 3, r: 1, dx: 18, dy: -12 }],
+        },
+        {
+          slotId: "missing_slot",
+          frame: 12,
+          offsets: [{ c: 0, r: 0, dx: 5, dy: 5 }],
+        },
+      ],
+    });
+    expect(meshUpsert.structuredContent.updatedCount).toBe(1);
+    expect(meshUpsert.structuredContent.skippedCount).toBe(1);
+    const wingMesh = (
+      meshUpsert.structuredContent.meshTracks as Record<
+        string,
+        Array<{
+          frame: number;
+          _aiEdited?: boolean;
+          offsets: Array<{ c: number; r: number; dx: number; dy: number }>;
+        }>
+      >
+    ).slot_wing;
+    expect(wingMesh[0]._aiEdited).toBe(true);
+    expect(wingMesh[0].offsets[0]).toEqual({ c: 3, r: 1, dx: 18, dy: -12 });
+
+    const attackWin = await callTool("set_attack_window", {
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+      durationFrames: 36,
+      loop: false,
+      phases: [
+        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 11 },
+        { name: "active", label: "発生", startFrame: 12, endFrame: 20 },
+        { name: "recovery", label: "硬直", startFrame: 21, endFrame: 35 },
+      ],
+      hitbox: {
+        id: "hitbox_wing",
+        boneId: "wing",
+        startFrame: 12,
+        endFrame: 20,
+        x: 30,
+        y: 10,
+        w: 90,
+        h: 70,
+        payload: { damage: 25, knockbackX: 14, hitstopFrames: 4 },
+      },
+      events: [
+        { frame: 12, name: "play_se", params: { cue: "wing_flap" } },
+        { frame: 14, name: "spawn_vfx", params: { id: "wind_wave" } },
+      ],
+    });
+    expect((attackWin.structuredContent.phases as unknown[]).length).toBe(3);
+
+    const savedAttackRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust",
+    );
+    const savedAttackJson = (await savedAttackRes.json()) as {
+      animation: AnimationSpec;
+    };
+    expect(evalBoxesAtFrame(savedAttackJson.animation, 11)).toHaveLength(0);
+    expect(evalBoxesAtFrame(savedAttackJson.animation, 12)).toHaveLength(1);
+    expect(evalBoxesAtFrame(savedAttackJson.animation, 20)).toHaveLength(1);
+    expect(evalBoxesAtFrame(savedAttackJson.animation, 21)).toHaveLength(0);
+    expect(evalEventsAtFrame(savedAttackJson.animation, 12)[0].name).toBe(
+      "play_se",
+    );
+  });
+});

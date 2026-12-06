@@ -1,0 +1,12 @@
+name = "tool-2d-motion-editor-worker"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "motion-editor-db"
+database_id = "local-dev-db"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "motion-editor-assets"

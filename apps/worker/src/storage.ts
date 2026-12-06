@@ -1,0 +1,549 @@
+import {
+  guessMimeType,
+  type AnimationSpec,
+  type CharacterSpec,
+} from "@motion-editor/shared";
+
+export interface Env {
+  DB: D1Database;
+  BUCKET: R2Bucket;
+  DEFAULT_PROJECT_ID?: string;
+}
+
+export class StorageError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "StorageError";
+  }
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CharacterSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  archetypeHint?: string;
+  updatedAt: string;
+  animationNames: string[];
+}
+
+export interface RevisionRecord {
+  id: string;
+  characterId: string;
+  animationName: string;
+  source: "human" | "ai";
+  note?: string;
+  r2SnapshotKey: string;
+  createdAt: string;
+}
+
+export interface SnapshotResult {
+  revisionId: string;
+  r2SnapshotKey: string;
+  createdAt: string;
+}
+
+export interface StoredAsset {
+  key: string;
+  body: ArrayBuffer;
+  contentType: string;
+  size: number;
+  etag?: string;
+}
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CharacterRow {
+  id: string;
+  project_id: string;
+  name: string;
+  archetype_hint: string | null;
+  rig_json: string;
+  updated_at: string;
+}
+
+interface AnimationRow {
+  id: string;
+  character_id: string;
+  name: string;
+  r2_key: string;
+  updated_at: string;
+}
+
+interface RevisionRow {
+  id: string;
+  character_id: string;
+  animation_name: string;
+  source: string;
+  note: string | null;
+  r2_snapshot_key: string;
+  created_at: string;
+}
+
+function sanitizeSegment(segment: string): string {
+  return segment.replace(/^\/+|\/+$/g, "");
+}
+
+export function resolveDefaultProjectId(env: Env): string {
+  return env.DEFAULT_PROJECT_ID?.trim() || "default";
+}
+
+export function partAssetKey(
+  projectId: string,
+  characterId: string,
+  filename: string,
+): string {
+  const cleanFilename = filename.replace(/\\/g, "/").replace(/^(\.\/|\/)+/, "");
+  return `projects/${sanitizeSegment(projectId)}/characters/${sanitizeSegment(characterId)}/parts/${cleanFilename}`;
+}
+
+export function animationJsonKey(
+  projectId: string,
+  characterId: string,
+  animName: string,
+): string {
+  return `projects/${sanitizeSegment(projectId)}/characters/${sanitizeSegment(characterId)}/animations/${sanitizeSegment(animName)}.json`;
+}
+
+export function revisionSnapshotKey(
+  projectId: string,
+  characterId: string,
+  animName: string,
+  revisionId: string,
+): string {
+  return `projects/${sanitizeSegment(projectId)}/characters/${sanitizeSegment(characterId)}/revisions/${sanitizeSegment(animName)}/${sanitizeSegment(revisionId)}.json`;
+}
+
+export async function ensureProject(
+  env: Env,
+  projectId: string,
+  name?: string,
+): Promise<ProjectRecord> {
+  const existing = await env.DB.prepare(
+    "SELECT id, name, created_at, updated_at FROM projects WHERE id = ?",
+  )
+    .bind(projectId)
+    .first<ProjectRow>();
+
+  if (existing) {
+    return {
+      id: existing.id,
+      name: existing.name,
+      createdAt: existing.created_at,
+      updatedAt: existing.updated_at,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const projectName = name ?? projectId;
+  await env.DB.prepare(
+    "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(projectId, projectName, now, now)
+    .run();
+
+  return {
+    id: projectId,
+    name: projectName,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export async function listCharacters(env: Env): Promise<CharacterSummary[]> {
+  const charRes = await env.DB.prepare(
+    "SELECT id, project_id, name, archetype_hint, updated_at FROM characters ORDER BY updated_at DESC",
+  ).all<Omit<CharacterRow, "rig_json">>();
+
+  const animRes = await env.DB.prepare(
+    "SELECT character_id, name FROM animations ORDER BY name ASC",
+  ).all<Pick<AnimationRow, "character_id" | "name">>();
+
+  const animMap = new Map<string, string[]>();
+  for (const row of animRes.results ?? []) {
+    const list = animMap.get(row.character_id) ?? [];
+    list.push(row.name);
+    animMap.set(row.character_id, list);
+  }
+
+  return (charRes.results ?? []).map((row) => ({
+    id: row.id,
+    projectId: row.project_id,
+    name: row.name,
+    ...(row.archetype_hint ? { archetypeHint: row.archetype_hint } : {}),
+    updatedAt: row.updated_at,
+    animationNames: animMap.get(row.id) ?? [],
+  }));
+}
+
+export async function getCharacter(
+  env: Env,
+  characterId: string,
+): Promise<CharacterSpec | null> {
+  const row = await env.DB.prepare(
+    "SELECT id, project_id, name, archetype_hint, rig_json, updated_at FROM characters WHERE id = ?",
+  )
+    .bind(characterId)
+    .first<CharacterRow>();
+
+  if (!row) return null;
+
+  const parsedRig = JSON.parse(row.rig_json) as Omit<CharacterSpec, "animations"> & {
+    animations?: Record<string, AnimationSpec>;
+  };
+
+  const animRes = await env.DB.prepare(
+    "SELECT name, r2_key FROM animations WHERE character_id = ? ORDER BY name ASC",
+  )
+    .bind(characterId)
+    .all<Pick<AnimationRow, "name" | "r2_key">>();
+
+  const animations: Record<string, AnimationSpec> = {};
+  for (const animRow of animRes.results ?? []) {
+    const obj = await env.BUCKET.get(animRow.r2_key);
+    if (obj) {
+      animations[animRow.name] = JSON.parse(await obj.text()) as AnimationSpec;
+    }
+  }
+
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    name: row.name,
+    ...(row.archetype_hint ? { archetypeHint: row.archetype_hint } : {}),
+    ...(parsedRig.notes ? { notes: parsedRig.notes } : {}),
+    fps: parsedRig.fps || 60,
+    facing: parsedRig.facing || "right",
+    parts: parsedRig.parts ?? {},
+    bones: parsedRig.bones ?? [],
+    slots: parsedRig.slots ?? [],
+    animations,
+  };
+}
+
+async function saveAnimationForProject(
+  env: Env,
+  projectId: string,
+  characterId: string,
+  animName: string,
+  animation: AnimationSpec,
+): Promise<{
+  characterId: string;
+  animationName: string;
+  r2Key: string;
+  updatedAt: string;
+  animation: AnimationSpec;
+}> {
+  const r2Key = animationJsonKey(projectId, characterId, animName);
+  const now = new Date().toISOString();
+
+  await env.BUCKET.put(r2Key, JSON.stringify(animation), {
+    httpMetadata: { contentType: "application/json" },
+  });
+
+  await env.DB.prepare(
+    `INSERT INTO animations (id, character_id, name, r2_key, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(character_id, name) DO UPDATE SET
+       r2_key = excluded.r2_key,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(`${characterId}:${animName}`, characterId, animName, r2Key, now)
+    .run();
+
+  await env.DB.prepare("UPDATE characters SET updated_at = ? WHERE id = ?")
+    .bind(now, characterId)
+    .run();
+
+  return {
+    characterId,
+    animationName: animName,
+    r2Key,
+    updatedAt: now,
+    animation,
+  };
+}
+
+export async function upsertCharacter(
+  env: Env,
+  char: CharacterSpec,
+): Promise<CharacterSpec> {
+  if (!char.id || !char.name) {
+    throw new StorageError(400, "Character must include 'id' and 'name'.");
+  }
+
+  const projectId = char.projectId || resolveDefaultProjectId(env);
+  await ensureProject(env, projectId);
+
+  const rigOnly = {
+    id: char.id,
+    projectId,
+    name: char.name,
+    ...(char.archetypeHint !== undefined
+      ? { archetypeHint: char.archetypeHint }
+      : {}),
+    ...(char.notes !== undefined ? { notes: char.notes } : {}),
+    fps: char.fps || 60,
+    facing: char.facing || "right",
+    parts: char.parts ?? {},
+    bones: char.bones ?? [],
+    slots: char.slots ?? [],
+  };
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO characters (id, project_id, name, archetype_hint, rig_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       project_id = excluded.project_id,
+       name = excluded.name,
+       archetype_hint = excluded.archetype_hint,
+       rig_json = excluded.rig_json,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(
+      char.id,
+      projectId,
+      char.name,
+      char.archetypeHint ?? null,
+      JSON.stringify(rigOnly),
+      now,
+    )
+    .run();
+
+  for (const [animName, animation] of Object.entries(char.animations ?? {})) {
+    await saveAnimationForProject(env, projectId, char.id, animName, animation);
+  }
+
+  const saved = await getCharacter(env, char.id);
+  if (!saved) {
+    throw new StorageError(500, `Failed to load saved character: ${char.id}`);
+  }
+  return saved;
+}
+
+export async function getAnimation(
+  env: Env,
+  characterId: string,
+  animName: string,
+): Promise<AnimationSpec | null> {
+  const row = await env.DB.prepare(
+    "SELECT r2_key FROM animations WHERE character_id = ? AND name = ?",
+  )
+    .bind(characterId, animName)
+    .first<Pick<AnimationRow, "r2_key">>();
+
+  if (!row) return null;
+
+  const obj = await env.BUCKET.get(row.r2_key);
+  if (!obj) return null;
+
+  return JSON.parse(await obj.text()) as AnimationSpec;
+}
+
+export async function putAnimation(
+  env: Env,
+  characterId: string,
+  animName: string,
+  animation: AnimationSpec,
+): Promise<{
+  characterId: string;
+  animationName: string;
+  r2Key: string;
+  updatedAt: string;
+  animation: AnimationSpec;
+}> {
+  const charRow = await env.DB.prepare(
+    "SELECT project_id FROM characters WHERE id = ?",
+  )
+    .bind(characterId)
+    .first<Pick<CharacterRow, "project_id">>();
+
+  if (!charRow) {
+    throw new StorageError(404, `Character not found: ${characterId}`);
+  }
+
+  return saveAnimationForProject(
+    env,
+    charRow.project_id,
+    characterId,
+    animName,
+    animation,
+  );
+}
+
+export async function createSnapshot(
+  env: Env,
+  characterId: string,
+  animName: string,
+  source: "human" | "ai",
+  note?: string,
+): Promise<SnapshotResult> {
+  const charRow = await env.DB.prepare(
+    "SELECT project_id FROM characters WHERE id = ?",
+  )
+    .bind(characterId)
+    .first<Pick<CharacterRow, "project_id">>();
+
+  if (!charRow) {
+    throw new StorageError(404, `Character not found: ${characterId}`);
+  }
+
+  const animation = await getAnimation(env, characterId, animName);
+  if (!animation) {
+    throw new StorageError(
+      404,
+      `Animation not found: ${characterId}/${animName}`,
+    );
+  }
+
+  const revisionId = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const r2SnapshotKey = revisionSnapshotKey(
+    charRow.project_id,
+    characterId,
+    animName,
+    revisionId,
+  );
+
+  await env.BUCKET.put(r2SnapshotKey, JSON.stringify(animation), {
+    httpMetadata: { contentType: "application/json" },
+  });
+
+  await env.DB.prepare(
+    `INSERT INTO revisions (id, character_id, animation_name, source, note, r2_snapshot_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      revisionId,
+      characterId,
+      animName,
+      source,
+      note ?? null,
+      r2SnapshotKey,
+      createdAt,
+    )
+    .run();
+
+  return {
+    revisionId,
+    r2SnapshotKey,
+    createdAt,
+  };
+}
+
+export async function listRevisions(
+  env: Env,
+  characterId: string,
+  animName: string,
+): Promise<RevisionRecord[]> {
+  const res = await env.DB.prepare(
+    `SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at
+     FROM revisions
+     WHERE character_id = ? AND animation_name = ?
+     ORDER BY created_at DESC`,
+  )
+    .bind(characterId, animName)
+    .all<RevisionRow>();
+
+  return (res.results ?? []).map((row) => ({
+    id: row.id,
+    characterId: row.character_id,
+    animationName: row.animation_name,
+    source: row.source === "ai" ? "ai" : "human",
+    ...(row.note ? { note: row.note } : {}),
+    r2SnapshotKey: row.r2_snapshot_key,
+    createdAt: row.created_at,
+  }));
+}
+
+export async function restoreRevision(
+  env: Env,
+  revisionId: string,
+): Promise<{
+  characterId: string;
+  animationName: string;
+  animation: AnimationSpec;
+} | null> {
+  const row = await env.DB.prepare(
+    `SELECT id, character_id, animation_name, r2_snapshot_key
+     FROM revisions
+     WHERE id = ?`,
+  )
+    .bind(revisionId)
+    .first<Pick<RevisionRow, "id" | "character_id" | "animation_name" | "r2_snapshot_key">>();
+
+  if (!row) return null;
+
+  const obj = await env.BUCKET.get(row.r2_snapshot_key);
+  if (!obj) {
+    throw new StorageError(
+      404,
+      `Snapshot object missing in R2: ${row.r2_snapshot_key}`,
+    );
+  }
+
+  const animation = JSON.parse(await obj.text()) as AnimationSpec;
+  await putAnimation(env, row.character_id, row.animation_name, animation);
+
+  return {
+    characterId: row.character_id,
+    animationName: row.animation_name,
+    animation,
+  };
+}
+
+export async function putAsset(
+  env: Env,
+  key: string,
+  body: ArrayBuffer | Uint8Array | string,
+  contentType?: string,
+): Promise<{ key: string; contentType: string; size: number }> {
+  const cleanKey = sanitizeSegment(key);
+  const resolvedType = contentType || guessMimeType(cleanKey);
+  const obj = await env.BUCKET.put(cleanKey, body, {
+    httpMetadata: { contentType: resolvedType },
+  });
+  const size =
+    obj?.size ??
+    (typeof body === "string"
+      ? new TextEncoder().encode(body).byteLength
+      : body.byteLength);
+  return {
+    key: cleanKey,
+    contentType: resolvedType,
+    size,
+  };
+}
+
+export async function getAsset(
+  env: Env,
+  key: string,
+): Promise<StoredAsset | null> {
+  const cleanKey = sanitizeSegment(key);
+  const obj = await env.BUCKET.get(cleanKey);
+  if (!obj) return null;
+
+  const body = await obj.arrayBuffer();
+  return {
+    key: cleanKey,
+    body,
+    contentType: obj.httpMetadata?.contentType || guessMimeType(cleanKey),
+    size: obj.size ?? body.byteLength,
+    etag: obj.httpEtag,
+  };
+}

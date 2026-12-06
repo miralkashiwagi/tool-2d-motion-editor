@@ -1,0 +1,316 @@
+import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
+import { handleMcpRequest } from "./mcp";
+import {
+  createSnapshot,
+  getAnimation,
+  getAsset,
+  getCharacter,
+  listCharacters,
+  listRevisions,
+  partAssetKey,
+  putAnimation,
+  putAsset,
+  resolveDefaultProjectId,
+  restoreRevision,
+  StorageError,
+  upsertCharacter,
+  type Env,
+} from "./storage";
+import { importCharacterZipBuffer } from "./zip";
+
+export type { Env } from "./storage";
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Authorization, x-asset-key, Mcp-Session-Id",
+};
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "application/json",
+    },
+  });
+}
+
+async function parseJsonBody<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new StorageError(400, "Invalid JSON request body.");
+  }
+}
+
+async function parseOptionalJsonBody<T>(request: Request): Promise<T | null> {
+  const text = await request.text();
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new StorageError(400, "Invalid JSON request body.");
+  }
+}
+
+function isFileLike(value: unknown): value is Blob & { name?: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "arrayBuffer" in value &&
+    typeof (value as Blob).arrayBuffer === "function"
+  );
+}
+
+async function handleRoute(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const { pathname } = url;
+  const method = request.method.toUpperCase();
+
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  if (method === "GET" && pathname === "/health") {
+    return jsonResponse({
+      ok: true,
+      service: "tool-2d-motion-editor-worker",
+    });
+  }
+
+  if (method === "POST" && pathname === "/mcp") {
+    return handleMcpRequest(request, env, CORS_HEADERS);
+  }
+
+  if (method === "POST" && pathname === "/api/characters/import-zip") {
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
+    let projectId = url.searchParams.get("projectId") || undefined;
+    let buffer: ArrayBuffer;
+
+    if (contentType.includes("multipart/form-data")) {
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!isFileLike(file)) {
+        throw new StorageError(
+          400,
+          "Multipart form-data must include a 'file' field.",
+        );
+      }
+      const formProjectId = form.get("projectId");
+      if (typeof formProjectId === "string" && formProjectId.trim()) {
+        projectId = formProjectId.trim();
+      }
+      buffer = await file.arrayBuffer();
+    } else {
+      buffer = await request.arrayBuffer();
+    }
+
+    if (buffer.byteLength === 0) {
+      throw new StorageError(400, "ZIP payload is empty.");
+    }
+
+    const result = await importCharacterZipBuffer(env, buffer, { projectId });
+    return jsonResponse(result, 201);
+  }
+
+  if (pathname === "/api/characters") {
+    if (method === "GET") {
+      const characters = await listCharacters(env);
+      return jsonResponse({ characters });
+    }
+    if (method === "POST") {
+      const body = await parseJsonBody<CharacterSpec>(request);
+      const character = await upsertCharacter(env, body);
+      return jsonResponse({ character }, 201);
+    }
+  }
+
+  if (pathname === "/api/assets" && method === "POST") {
+    const contentType = (request.headers.get("content-type") || "").toLowerCase();
+    let key =
+      request.headers.get("x-asset-key") ||
+      url.searchParams.get("key") ||
+      undefined;
+    let assetContentType: string | undefined;
+    let body: ArrayBuffer;
+
+    if (contentType.includes("multipart/form-data")) {
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!isFileLike(file)) {
+        throw new StorageError(
+          400,
+          "Multipart form-data must include a 'file' field.",
+        );
+      }
+      const formKey = form.get("key");
+      if (typeof formKey === "string" && formKey.trim()) {
+        key = formKey.trim();
+      }
+      if (!key) {
+        const charId = form.get("characterId");
+        const projectId =
+          (typeof form.get("projectId") === "string" &&
+            (form.get("projectId") as string).trim()) ||
+          resolveDefaultProjectId(env);
+        const filename =
+          (typeof form.get("filename") === "string" &&
+            (form.get("filename") as string).trim()) ||
+          file.name ||
+          `asset-${crypto.randomUUID()}`;
+        key =
+          typeof charId === "string" && charId.trim()
+            ? partAssetKey(projectId, charId.trim(), filename)
+            : `assets/${filename}`;
+      }
+      const formType = form.get("contentType");
+      assetContentType =
+        (typeof formType === "string" && formType.trim()) ||
+        (file.type ? file.type : undefined);
+      body = await file.arrayBuffer();
+    } else {
+      if (!key) {
+        throw new StorageError(
+          400,
+          "Asset key is required via 'x-asset-key' header or '?key=' query parameter.",
+        );
+      }
+      assetContentType = request.headers.get("content-type") || undefined;
+      body = await request.arrayBuffer();
+    }
+
+    const stored = await putAsset(env, key, body, assetContentType);
+    return jsonResponse(stored, 201);
+  }
+
+  if (method === "GET" && pathname.startsWith("/api/assets/")) {
+    const rawKey = pathname.slice("/api/assets/".length);
+    if (!rawKey) {
+      throw new StorageError(400, "Asset key is required.");
+    }
+    const key = decodeURIComponent(rawKey);
+    const asset = await getAsset(env, key);
+    if (!asset) {
+      return jsonResponse({ error: `Asset not found: ${key}` }, 404);
+    }
+    return new Response(asset.body, {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        "Content-Type": asset.contentType,
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  }
+
+  const restoreMatch = pathname.match(/^\/api\/revisions\/([^/]+)\/restore$/);
+  if (restoreMatch && method === "POST") {
+    const revId = decodeURIComponent(restoreMatch[1]);
+    const restored = await restoreRevision(env, revId);
+    if (!restored) {
+      return jsonResponse({ error: `Revision not found: ${revId}` }, 404);
+    }
+    return jsonResponse(restored);
+  }
+
+  const snapshotsMatch = pathname.match(
+    /^\/api\/characters\/([^/]+)\/animations\/([^/]+)\/snapshots$/,
+  );
+  if (snapshotsMatch && method === "POST") {
+    const charId = decodeURIComponent(snapshotsMatch[1]);
+    const animName = decodeURIComponent(snapshotsMatch[2]);
+    const body = await parseOptionalJsonBody<{
+      source?: "human" | "ai";
+      note?: string;
+    }>(request);
+    const source = body?.source === "ai" ? "ai" : "human";
+    const snapshot = await createSnapshot(
+      env,
+      charId,
+      animName,
+      source,
+      body?.note,
+    );
+    return jsonResponse(snapshot, 201);
+  }
+
+  const revisionsMatch = pathname.match(
+    /^\/api\/characters\/([^/]+)\/animations\/([^/]+)\/revisions$/,
+  );
+  if (revisionsMatch && method === "GET") {
+    const charId = decodeURIComponent(revisionsMatch[1]);
+    const animName = decodeURIComponent(revisionsMatch[2]);
+    const revisions = await listRevisions(env, charId, animName);
+    return jsonResponse({ revisions });
+  }
+
+  const animMatch = pathname.match(
+    /^\/api\/characters\/([^/]+)\/animations\/([^/]+)$/,
+  );
+  if (animMatch) {
+    const charId = decodeURIComponent(animMatch[1]);
+    const animName = decodeURIComponent(animMatch[2]);
+    if (method === "GET") {
+      const animation = await getAnimation(env, charId, animName);
+      if (!animation) {
+        return jsonResponse(
+          { error: `Animation not found: ${charId}/${animName}` },
+          404,
+        );
+      }
+      return jsonResponse({
+        characterId: charId,
+        animationName: animName,
+        animation,
+      });
+    }
+    if (method === "PUT") {
+      const body = await parseJsonBody<
+        AnimationSpec | { animation: AnimationSpec }
+      >(request);
+      const animation =
+        "animation" in body && body.animation ? body.animation : (body as AnimationSpec);
+      const saved = await putAnimation(env, charId, animName, animation);
+      return jsonResponse(saved);
+    }
+  }
+
+  const charMatch = pathname.match(/^\/api\/characters\/([^/]+)$/);
+  if (charMatch) {
+    const charId = decodeURIComponent(charMatch[1]);
+    if (method === "GET") {
+      const character = await getCharacter(env, charId);
+      if (!character) {
+        return jsonResponse({ error: `Character not found: ${charId}` }, 404);
+      }
+      return jsonResponse({ character });
+    }
+    if (method === "PUT") {
+      const body = await parseJsonBody<CharacterSpec>(request);
+      const character = await upsertCharacter(env, { ...body, id: charId });
+      return jsonResponse({ character });
+    }
+  }
+
+  return jsonResponse({ error: `Not Found: ${method} ${pathname}` }, 404);
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<Response> {
+    try {
+      return await handleRoute(request, env);
+    } catch (err) {
+      if (err instanceof StorageError) {
+        return jsonResponse({ error: err.message }, err.status);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return jsonResponse({ error: message }, 500);
+    }
+  },
+};

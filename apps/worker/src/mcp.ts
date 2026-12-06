@@ -1,0 +1,856 @@
+import {
+  createEmptyAnimation,
+  DEFAULT_TRANSFORM,
+  upsertMeshKeyframeOffsets,
+  type AnimationSpec,
+  type BoneKeyframe,
+  type BoxKeyframe,
+  type CollisionBoxTrack,
+  type EaseType,
+  type MeshVertexOffset,
+  type MotionEvent,
+  type PhaseRange,
+} from "@motion-editor/shared";
+import {
+  createSnapshot,
+  getAnimation,
+  getCharacter,
+  listCharacters,
+  putAnimation,
+  type Env,
+} from "./storage";
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface McpToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+const MCP_TOOLS = [
+  {
+    name: "list_characters",
+    description:
+      "List registered characters with their IDs, names, archetype hints, and animation names.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_character_rig",
+    description:
+      "Get a character's bones (id, role, parentId, length, notes, bindPose), slots, and part metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string", description: "Target character ID" },
+      },
+      required: ["characterId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_animation",
+    description:
+      "Get an animation's durationFrames, loop, phases, boneTracks, meshTracks, slotOrderTracks, boxes, and events.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "create_snapshot",
+    description:
+      "Create a revision snapshot of the current animation in D1 and R2 before editing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        source: { type: "string", enum: ["human", "ai"] },
+        note: { type: "string" },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upsert_bone_keyframes",
+    description:
+      "Add or update bone keyframes with _aiEdited=true. Non-existent boneIds are skipped with warnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        keyframes: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              boneId: { type: "string" },
+              frame: { type: "number" },
+              x: { type: "number" },
+              y: { type: "number" },
+              rot: { type: "number" },
+              sx: { type: "number" },
+              sy: { type: "number" },
+              ease: {
+                type: "string",
+                enum: [
+                  "linear",
+                  "stepped",
+                  "cubic-in",
+                  "cubic-out",
+                  "cubic-in-out",
+                ],
+              },
+            },
+            required: ["boneId", "frame"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["characterId", "animationName", "keyframes"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upsert_mesh_keyframes",
+    description:
+      "Add or update grid mesh vertex offsets (c, r, dx, dy) for slots with _aiEdited=true. Non-existent slotIds are skipped with warnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        keyframes: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              slotId: { type: "string" },
+              frame: { type: "number" },
+              ease: {
+                type: "string",
+                enum: [
+                  "linear",
+                  "stepped",
+                  "cubic-in",
+                  "cubic-out",
+                  "cubic-in-out",
+                ],
+              },
+              offsets: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    c: { type: "number" },
+                    r: { type: "number" },
+                    dx: { type: "number" },
+                    dy: { type: "number" },
+                  },
+                  required: ["c", "r", "dx", "dy"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["slotId", "frame", "offsets"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["characterId", "animationName", "keyframes"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "set_attack_window",
+    description:
+      "Configure attack phases (anticipation/active/recovery), active hitbox range with payload metadata, and motion events in one call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string" },
+        animationName: { type: "string" },
+        durationFrames: { type: "number" },
+        loop: { type: "boolean" },
+        phases: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              label: { type: "string" },
+              startFrame: { type: "number" },
+              endFrame: { type: "number" },
+              color: { type: "string" },
+            },
+            required: ["name", "startFrame", "endFrame"],
+            additionalProperties: false,
+          },
+        },
+        hitbox: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            boneId: { type: "string" },
+            startFrame: { type: "number" },
+            endFrame: { type: "number" },
+            x: { type: "number" },
+            y: { type: "number" },
+            w: { type: "number" },
+            h: { type: "number" },
+            payload: { type: "object" },
+          },
+          required: ["boneId", "startFrame", "endFrame", "x", "y", "w", "h"],
+          additionalProperties: false,
+        },
+        events: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              frame: { type: "number" },
+              name: { type: "string" },
+              params: { type: "object" },
+            },
+            required: ["frame", "name"],
+            additionalProperties: false,
+          },
+        },
+        replaceEvents: { type: "boolean" },
+      },
+      required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+function jsonRpcSuccess(
+  id: string | number | null,
+  result: unknown,
+  headers?: HeadersInit,
+): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json",
+      ...headers,
+    },
+  });
+}
+
+function jsonRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+  headers?: HeadersInit,
+): Response {
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: { code, message },
+    }),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        ...headers,
+      },
+    },
+  );
+}
+
+function toolError(text: string): McpToolResult {
+  return {
+    content: [{ type: "text", text }],
+    isError: true,
+  };
+}
+
+function toolSuccess(
+  summary: string,
+  structuredContent: Record<string, unknown>,
+): McpToolResult {
+  return {
+    content: [{ type: "text", text: summary }],
+    structuredContent,
+  };
+}
+
+async function handleListCharacters(env: Env): Promise<McpToolResult> {
+  const characters = await listCharacters(env);
+  const names =
+    characters
+      .map(
+        (c) =>
+          `${c.id} (${c.name}${c.archetypeHint ? `, ${c.archetypeHint}` : ""}: [${c.animationNames.join(", ")}])`,
+      )
+      .join("; ") || "none";
+  return toolSuccess(
+    `Listed ${characters.length} character(s): ${names}.`,
+    { characters },
+  );
+}
+
+async function handleGetCharacterRig(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  if (!characterId) {
+    return toolError("characterId is required.");
+  }
+
+  const char = await getCharacter(env, characterId);
+  if (!char) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const partsMeta = Object.fromEntries(
+    Object.entries(char.parts ?? {}).map(([id, p]) => [
+      id,
+      {
+        id: p.id,
+        name: p.name,
+        ...(p.file ? { file: p.file } : {}),
+        ...(p.r2Key ? { r2Key: p.r2Key } : {}),
+        ...(p.kind ? { kind: p.kind } : {}),
+        w: p.w,
+        h: p.h,
+        pivotX: p.pivotX,
+        pivotY: p.pivotY,
+        meshCols: p.meshCols,
+        meshRows: p.meshRows,
+      },
+    ]),
+  );
+
+  const rig = {
+    id: char.id,
+    name: char.name,
+    ...(char.archetypeHint ? { archetypeHint: char.archetypeHint } : {}),
+    ...(char.notes ? { notes: char.notes } : {}),
+    fps: char.fps,
+    facing: char.facing,
+    bones: char.bones,
+    slots: char.slots,
+    parts: partsMeta,
+    animationNames: Object.keys(char.animations ?? {}),
+  };
+
+  return toolSuccess(
+    `Loaded rig for ${char.name} (${char.id}): ${char.bones.length} bone(s), ${char.slots.length} slot(s), ${Object.keys(partsMeta).length} part(s).`,
+    rig,
+  );
+}
+
+async function handleGetAnimation(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const anim = await getAnimation(env, characterId, animationName);
+  if (!anim) {
+    return toolError(`Animation not found: ${characterId}/${animationName}`);
+  }
+
+  const payload = {
+    characterId,
+    animationName,
+    durationFrames: anim.durationFrames,
+    loop: anim.loop,
+    phases: anim.phases,
+    boneTracks: anim.boneTracks,
+    meshTracks: anim.meshTracks,
+    slotOrderTracks: anim.slotOrderTracks,
+    boxes: anim.boxes,
+    events: anim.events,
+  };
+
+  return toolSuccess(
+    `Loaded animation ${characterId}/${animationName}: ${anim.durationFrames}F, loop=${anim.loop}, ${anim.phases.length} phase(s), ${Object.keys(anim.boneTracks).length} bone track(s), ${Object.keys(anim.meshTracks).length} mesh track(s), ${anim.boxes.length} box(es), ${anim.events.length} event(s).`,
+    payload,
+  );
+}
+
+async function handleCreateSnapshot(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  const source = args.source === "human" ? "human" : "ai";
+  const note = typeof args.note === "string" ? args.note : undefined;
+
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  try {
+    const res = await createSnapshot(
+      env,
+      characterId,
+      animationName,
+      source,
+      note,
+    );
+    return toolSuccess(
+      `Created ${source} snapshot ${res.revisionId} for ${characterId}/${animationName}.`,
+      {
+        characterId,
+        animationName,
+        revisionId: res.revisionId,
+        r2SnapshotKey: res.r2SnapshotKey,
+        createdAt: res.createdAt,
+      },
+    );
+  } catch (err) {
+    return toolError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+interface UpsertBoneKeyframeInput {
+  boneId: string;
+  frame: number;
+  x?: number;
+  y?: number;
+  rot?: number;
+  sx?: number;
+  sy?: number;
+  ease?: EaseType;
+}
+
+async function handleUpsertBoneKeyframes(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  const keyframes = Array.isArray(args.keyframes)
+    ? (args.keyframes as UpsertBoneKeyframeInput[])
+    : [];
+
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const char = await getCharacter(env, characterId);
+  if (!char) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const anim: AnimationSpec =
+    (await getAnimation(env, characterId, animationName)) ??
+    createEmptyAnimation();
+
+  const boneMap = new Map(char.bones.map((b) => [b.id, b]));
+  const boneTracks: Record<string, BoneKeyframe[]> = { ...anim.boneTracks };
+  const warnings: string[] = [];
+  let updatedCount = 0;
+  let skippedCount = 0;
+
+  for (const input of keyframes) {
+    const bone = boneMap.get(input.boneId);
+    if (!bone) {
+      warnings.push(
+        `Bone "${input.boneId}" does not exist on character "${characterId}"; skipped frame ${input.frame}.`,
+      );
+      skippedCount++;
+      continue;
+    }
+
+    const track = [...(boneTracks[input.boneId] ?? [])];
+    const existingIdx = track.findIndex((k) => k.frame === input.frame);
+    const base =
+      existingIdx >= 0
+        ? track[existingIdx]
+        : (bone.bindPose ?? DEFAULT_TRANSFORM);
+
+    const nextKey: BoneKeyframe = {
+      frame: input.frame,
+      x: input.x ?? base.x,
+      y: input.y ?? base.y,
+      rot: input.rot ?? base.rot,
+      sx: input.sx ?? base.sx,
+      sy: input.sy ?? base.sy,
+      ...(input.ease !== undefined
+        ? { ease: input.ease }
+        : existingIdx >= 0 && track[existingIdx].ease !== undefined
+          ? { ease: track[existingIdx].ease }
+          : {}),
+      _aiEdited: true,
+    };
+
+    if (existingIdx >= 0) {
+      track[existingIdx] = nextKey;
+    } else {
+      track.push(nextKey);
+    }
+    track.sort((a, b) => a.frame - b.frame);
+    boneTracks[input.boneId] = track;
+    updatedCount++;
+  }
+
+  const nextAnim: AnimationSpec = { ...anim, boneTracks };
+  await putAnimation(env, characterId, animationName, nextAnim);
+
+  const warningText =
+    warnings.length > 0
+      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
+      : "";
+  return toolSuccess(
+    `Upserted ${updatedCount} bone keyframe(s) in ${characterId}/${animationName} (_aiEdited=true, skipped=${skippedCount}).${warningText}`,
+    {
+      characterId,
+      animationName,
+      updatedCount,
+      skippedCount,
+      warnings,
+      boneTracks: nextAnim.boneTracks,
+    },
+  );
+}
+
+interface UpsertMeshKeyframeInput {
+  slotId: string;
+  frame: number;
+  ease?: EaseType;
+  offsets: MeshVertexOffset[];
+}
+
+async function handleUpsertMeshKeyframes(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  const keyframes = Array.isArray(args.keyframes)
+    ? (args.keyframes as UpsertMeshKeyframeInput[])
+    : [];
+
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const char = await getCharacter(env, characterId);
+  if (!char) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const anim: AnimationSpec =
+    (await getAnimation(env, characterId, animationName)) ??
+    createEmptyAnimation();
+
+  const slotIds = new Set(char.slots.map((s) => s.id));
+  const meshTracks = { ...anim.meshTracks };
+  const warnings: string[] = [];
+  let updatedCount = 0;
+  let skippedCount = 0;
+
+  for (const input of keyframes) {
+    if (!slotIds.has(input.slotId)) {
+      warnings.push(
+        `Slot "${input.slotId}" does not exist on character "${characterId}"; skipped frame ${input.frame}.`,
+      );
+      skippedCount++;
+      continue;
+    }
+
+    meshTracks[input.slotId] = upsertMeshKeyframeOffsets(
+      meshTracks[input.slotId] ?? [],
+      input.frame,
+      input.offsets ?? [],
+      { ease: input.ease, aiEdited: true },
+    );
+    updatedCount++;
+  }
+
+  const nextAnim: AnimationSpec = { ...anim, meshTracks };
+  await putAnimation(env, characterId, animationName, nextAnim);
+
+  const warningText =
+    warnings.length > 0
+      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
+      : "";
+  return toolSuccess(
+    `Upserted ${updatedCount} mesh keyframe(s) in ${characterId}/${animationName} (_aiEdited=true, skipped=${skippedCount}).${warningText}`,
+    {
+      characterId,
+      animationName,
+      updatedCount,
+      skippedCount,
+      warnings,
+      meshTracks: nextAnim.meshTracks,
+    },
+  );
+}
+
+interface HitboxInput {
+  id?: string;
+  boneId: string;
+  startFrame: number;
+  endFrame: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  payload?: Record<string, unknown>;
+}
+
+async function handleSetAttackWindow(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId = String(args.characterId ?? "");
+  const animationName = String(args.animationName ?? "");
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  const char = await getCharacter(env, characterId);
+  if (!char) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const anim: AnimationSpec =
+    (await getAnimation(env, characterId, animationName)) ??
+    createEmptyAnimation();
+
+  const boneIds = new Set(char.bones.map((b) => b.id));
+  const warnings: string[] = [];
+
+  const durationFrames =
+    typeof args.durationFrames === "number"
+      ? args.durationFrames
+      : anim.durationFrames;
+  const loop = typeof args.loop === "boolean" ? args.loop : anim.loop;
+  const phases: PhaseRange[] = Array.isArray(args.phases)
+    ? (args.phases as PhaseRange[]).map((p) => ({ ...p }))
+    : [...anim.phases];
+
+  let boxes: CollisionBoxTrack[] = anim.boxes.map((b) => ({
+    ...b,
+    keys: b.keys.map((k) => ({ ...k })),
+  }));
+
+  if (args.hitbox && typeof args.hitbox === "object") {
+    const hb = args.hitbox as HitboxInput;
+    if (!boneIds.has(hb.boneId)) {
+      warnings.push(
+        `Hitbox bone "${hb.boneId}" does not exist on character "${characterId}"; skipped hitbox update.`,
+      );
+    } else {
+      const boxId = hb.id || "hitbox_main";
+      const keys: BoxKeyframe[] = [];
+      if (hb.startFrame > 0) {
+        keys.push({
+          frame: 0,
+          active: false,
+          x: hb.x,
+          y: hb.y,
+          w: hb.w,
+          h: hb.h,
+        });
+      }
+      keys.push({
+        frame: hb.startFrame,
+        active: true,
+        x: hb.x,
+        y: hb.y,
+        w: hb.w,
+        h: hb.h,
+      });
+      keys.push({
+        frame: hb.endFrame + 1,
+        active: false,
+        x: hb.x,
+        y: hb.y,
+        w: hb.w,
+        h: hb.h,
+      });
+
+      const nextBox: CollisionBoxTrack = {
+        id: boxId,
+        type: "hitbox",
+        boneId: hb.boneId,
+        ...(hb.payload ? { payload: hb.payload } : {}),
+        keys,
+      };
+
+      const idx = boxes.findIndex((b) => b.id === boxId);
+      if (idx >= 0) {
+        boxes[idx] = nextBox;
+      } else {
+        boxes.push(nextBox);
+      }
+    }
+  }
+
+  let events: MotionEvent[] = anim.events.map((e) => ({ ...e }));
+  if (Array.isArray(args.events)) {
+    const incoming = (args.events as MotionEvent[]).map((e) => ({ ...e }));
+    if (args.replaceEvents === true) {
+      events = incoming;
+    } else {
+      for (const ev of incoming) {
+        const idx = events.findIndex(
+          (existing) =>
+            existing.frame === ev.frame && existing.name === ev.name,
+        );
+        if (idx >= 0) {
+          events[idx] = ev;
+        } else {
+          events.push(ev);
+        }
+      }
+    }
+    events.sort((a, b) => a.frame - b.frame);
+  }
+
+  const nextAnim: AnimationSpec = {
+    ...anim,
+    durationFrames,
+    loop,
+    phases,
+    boxes,
+    events,
+  };
+  await putAnimation(env, characterId, animationName, nextAnim);
+
+  const warningText =
+    warnings.length > 0
+      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
+      : "";
+  return toolSuccess(
+    `Updated attack window on ${characterId}/${animationName}: ${phases.length} phase(s), ${boxes.length} box(es), ${events.length} event(s).${warningText}`,
+    {
+      characterId,
+      animationName,
+      durationFrames: nextAnim.durationFrames,
+      loop: nextAnim.loop,
+      phases: nextAnim.phases,
+      boxes: nextAnim.boxes,
+      events: nextAnim.events,
+      warnings,
+    },
+  );
+}
+
+async function dispatchToolCall(
+  env: Env,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  switch (name) {
+    case "list_characters":
+      return handleListCharacters(env);
+    case "get_character_rig":
+      return handleGetCharacterRig(env, args);
+    case "get_animation":
+      return handleGetAnimation(env, args);
+    case "create_snapshot":
+      return handleCreateSnapshot(env, args);
+    case "upsert_bone_keyframes":
+      return handleUpsertBoneKeyframes(env, args);
+    case "upsert_mesh_keyframes":
+      return handleUpsertMeshKeyframes(env, args);
+    case "set_attack_window":
+      return handleSetAttackWindow(env, args);
+    default:
+      return toolError(`Unknown MCP tool: ${name}`);
+  }
+}
+
+export async function handleMcpRequest(
+  request: Request,
+  env: Env,
+  corsHeaders: HeadersInit = {},
+): Promise<Response> {
+  let body: JsonRpcRequest;
+  try {
+    body = (await request.json()) as JsonRpcRequest;
+  } catch {
+    return jsonRpcError(null, -32700, "Parse error: invalid JSON", corsHeaders);
+  }
+
+  const id = body.id ?? null;
+  const method = body.method;
+  const params = body.params ?? {};
+
+  if (!method) {
+    return jsonRpcError(id, -32600, "Invalid Request: missing method", corsHeaders);
+  }
+
+  if (method === "notifications/initialized" || method.startsWith("notifications/")) {
+    if (body.id === undefined || body.id === null) {
+      return new Response(null, { status: 202, headers: corsHeaders });
+    }
+    return jsonRpcSuccess(id, {}, corsHeaders);
+  }
+
+  if (method === "initialize") {
+    const protocolVersion =
+      typeof params.protocolVersion === "string"
+        ? params.protocolVersion
+        : "2024-11-05";
+    return jsonRpcSuccess(
+      id,
+      {
+        protocolVersion,
+        capabilities: {
+          tools: {},
+        },
+        serverInfo: {
+          name: "tool-2d-motion-editor-mcp",
+          version: "0.1.0",
+        },
+      },
+      corsHeaders,
+    );
+  }
+
+  if (method === "ping") {
+    return jsonRpcSuccess(id, {}, corsHeaders);
+  }
+
+  if (method === "tools/list") {
+    return jsonRpcSuccess(id, { tools: MCP_TOOLS }, corsHeaders);
+  }
+
+  if (method === "tools/call") {
+    const toolName = typeof params.name === "string" ? params.name : "";
+    if (!toolName) {
+      return jsonRpcError(id, -32602, "Invalid params: missing tool name", corsHeaders);
+    }
+    const args =
+      params.arguments && typeof params.arguments === "object"
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    const result = await dispatchToolCall(env, toolName, args);
+    return jsonRpcSuccess(id, result, corsHeaders);
+  }
+
+  return jsonRpcError(id, -32601, `Method not found: ${method}`, corsHeaders);
+}

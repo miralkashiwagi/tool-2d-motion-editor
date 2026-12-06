@@ -1,0 +1,503 @@
+import {
+  createEmptyAnimation,
+  sampleMeshTrack,
+  upsertMeshKeyframeOffsets,
+  type AnimationSpec,
+  type BoneKeyframe,
+  type BoxKeyframe,
+  type CharacterSpec,
+  type CollisionBoxTrack,
+  type EaseType,
+  type MeshKeyframe,
+  type SlotOrderKeyframe,
+} from "@motion-editor/shared";
+import { createDefaultCharacters } from "./presets";
+
+export type ToolMode = "bone" | "mesh";
+export type TrackKind = "bone" | "mesh" | "slotOrder" | "box" | "event";
+export type SyncStatus = "local" | "synced" | "syncing" | "error";
+export type StoreEvent = "full" | "playback" | "viewport" | "sync";
+
+export interface SelectedTrackKey {
+  kind: TrackKind;
+  targetId: string;
+  index: number;
+}
+
+export interface EditorState {
+  characters: CharacterSpec[];
+  activeCharId: string;
+  activeAnimName: string;
+  frame: number;
+  playing: boolean;
+  stopped: boolean;
+  selectedBoneId: string | null;
+  selectedSlotId: string | null;
+  selectedMeshVertex: { c: number; r: number };
+  selectedKey: SelectedTrackKey | null;
+  toolMode: ToolMode;
+  showOnionSkin: boolean;
+  showBones: boolean;
+  showBoxes: boolean;
+  zoom: number;
+  pan: { x: number; y: number };
+  partImages: Map<string, HTMLImageElement>;
+  workerOnline: boolean;
+  syncStatus: SyncStatus;
+  syncMessage: string;
+}
+
+interface PersistedState {
+  characters: CharacterSpec[];
+  activeCharId: string;
+  activeAnimName: string;
+}
+
+const STORAGE_KEY = "motion_editor_web_v1";
+
+function loadInitialPersisted(): PersistedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedState>;
+      if (Array.isArray(parsed.characters) && parsed.characters.length > 0) {
+        const activeCharId =
+          typeof parsed.activeCharId === "string" &&
+          parsed.characters.some((c) => c.id === parsed.activeCharId)
+            ? parsed.activeCharId
+            : parsed.characters[0].id;
+        const ch =
+          parsed.characters.find((c) => c.id === activeCharId) ??
+          parsed.characters[0];
+        const animNames = Object.keys(ch.animations ?? {});
+        const activeAnimName =
+          typeof parsed.activeAnimName === "string" &&
+          ch.animations?.[parsed.activeAnimName]
+            ? parsed.activeAnimName
+            : animNames[0] ?? "default";
+        return {
+          characters: parsed.characters,
+          activeCharId,
+          activeAnimName,
+        };
+      }
+    }
+  } catch {
+    // Fallback to default presets when localStorage is unavailable or corrupt.
+  }
+
+  const defaults = createDefaultCharacters();
+  return {
+    characters: defaults,
+    activeCharId: defaults[0].id,
+    activeAnimName: Object.keys(defaults[0].animations)[0] ?? "slash_attack",
+  };
+}
+
+const initial = loadInitialPersisted();
+const initialChar =
+  initial.characters.find((c) => c.id === initial.activeCharId) ??
+  initial.characters[0];
+
+const state: EditorState = {
+  characters: initial.characters,
+  activeCharId: initial.activeCharId,
+  activeAnimName: initial.activeAnimName,
+  frame: 0,
+  playing: false,
+  stopped: true,
+  selectedBoneId: initialChar?.bones[1]?.id ?? initialChar?.bones[0]?.id ?? null,
+  selectedSlotId: initialChar?.slots[0]?.id ?? null,
+  selectedMeshVertex: { c: 3, r: 0 },
+  selectedKey: null,
+  toolMode: "bone",
+  showOnionSkin: true,
+  showBones: true,
+  showBoxes: true,
+  zoom: 1.15,
+  pan: { x: 0, y: 0 },
+  partImages: new Map<string, HTMLImageElement>(),
+  workerOnline: false,
+  syncStatus: "local",
+  syncMessage: "ローカルモード",
+};
+
+type Listener = (event: StoreEvent) => void;
+const listeners = new Set<Listener>();
+
+export function subscribe(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function notify(event: StoreEvent = "full"): void {
+  for (const listener of listeners) {
+    listener(event);
+  }
+}
+
+export function getState(): EditorState {
+  return state;
+}
+
+export function getChar(): CharacterSpec {
+  const found = state.characters.find((c) => c.id === state.activeCharId);
+  if (found) return found;
+  if (state.characters.length === 0) {
+    const defaults = createDefaultCharacters();
+    state.characters = defaults;
+  }
+  state.activeCharId = state.characters[0].id;
+  return state.characters[0];
+}
+
+export function getAnim(ch: CharacterSpec = getChar()): AnimationSpec | null {
+  const animations = ch.animations ?? {};
+  const names = Object.keys(animations);
+  if (names.length === 0) return null;
+  if (!animations[state.activeAnimName]) {
+    state.activeAnimName = names[0];
+  }
+  return animations[state.activeAnimName] ?? null;
+}
+
+export function ensureAnim(ch: CharacterSpec = getChar()): AnimationSpec {
+  const existing = getAnim(ch);
+  if (existing) return existing;
+  const created = createEmptyAnimation(36, false);
+  ch.animations = ch.animations ?? {};
+  const animName = state.activeAnimName || "default";
+  ch.animations[animName] = created;
+  state.activeAnimName = animName;
+  return created;
+}
+
+export function getImageKey(charId: string, partId: string): string {
+  return `${charId}:${partId}`;
+}
+
+export function getPartImage(
+  charId: string,
+  partId: string,
+): HTMLImageElement | undefined {
+  return state.partImages.get(getImageKey(charId, partId));
+}
+
+export function setPartImage(
+  charId: string,
+  partId: string,
+  image: HTMLImageElement,
+): void {
+  state.partImages.set(getImageKey(charId, partId), image);
+}
+
+export function saveToLocalStorage(): boolean {
+  try {
+    const payload: PersistedState = {
+      characters: state.characters,
+      activeCharId: state.activeCharId,
+      activeAnimName: state.activeAnimName,
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function setSyncState(
+  workerOnline: boolean,
+  syncStatus: SyncStatus,
+  syncMessage: string,
+): void {
+  state.workerOnline = workerOnline;
+  state.syncStatus = syncStatus;
+  state.syncMessage = syncMessage;
+  notify("sync");
+}
+
+/**
+ * 停止中 (stopped: true) または終端到達後の再生は 0F から開始。
+ * 一時停止中 (stopped: false, playing: false) の再生は現在フレームから再開。
+ */
+export function play(): void {
+  const anim = getAnim();
+  if (!anim) return;
+  const dur = Math.max(1, Number(anim.durationFrames) || 42);
+  if (state.stopped || state.frame >= dur) {
+    state.frame = 0;
+  }
+  state.playing = true;
+  state.stopped = false;
+  notify("full");
+}
+
+export function pause(): void {
+  state.playing = false;
+  state.stopped = false;
+  notify("full");
+}
+
+export function togglePlay(): void {
+  if (state.playing) {
+    pause();
+  } else {
+    play();
+  }
+}
+
+export function stop(): void {
+  state.playing = false;
+  state.stopped = true;
+  state.frame = 0;
+  notify("full");
+}
+
+export function setPausedAtFrame(nextFrame: number, emit: StoreEvent = "full"): void {
+  const anim = getAnim();
+  const dur = Math.max(1, Number(anim?.durationFrames) || 42);
+  state.playing = false;
+  state.stopped = false;
+  state.frame = Math.max(0, Math.min(dur, Math.round(nextFrame)));
+  notify(emit);
+}
+
+export function advancePlaybackFrame(nextFrame: number, reachedEnd: boolean): void {
+  const anim = getAnim();
+  const dur = Math.max(1, Number(anim?.durationFrames) || 42);
+  if (reachedEnd) {
+    state.frame = dur;
+    state.playing = false;
+    state.stopped = true;
+    notify("full");
+    return;
+  }
+  state.frame = Math.max(0, Math.min(dur, nextFrame));
+  notify("playback");
+}
+
+export function setActiveCharacter(charId: string): void {
+  const target = state.characters.find((c) => c.id === charId);
+  if (!target) return;
+  state.activeCharId = target.id;
+  const animNames = Object.keys(target.animations ?? {});
+  state.activeAnimName = animNames[0] ?? "default";
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  state.selectedBoneId = target.bones[1]?.id ?? target.bones[0]?.id ?? null;
+  state.selectedSlotId = target.slots[0]?.id ?? null;
+  state.selectedKey = null;
+  notify("full");
+}
+
+export function setActiveAnimation(animName: string): void {
+  const ch = getChar();
+  if (!ch.animations?.[animName]) return;
+  state.activeAnimName = animName;
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  state.selectedKey = null;
+  notify("full");
+}
+
+export function upsertCharacter(
+  charSpec: CharacterSpec,
+  preferredAnimName?: string,
+): void {
+  const idx = state.characters.findIndex((c) => c.id === charSpec.id);
+  if (idx >= 0) {
+    state.characters[idx] = charSpec;
+  } else {
+    state.characters.push(charSpec);
+  }
+  state.activeCharId = charSpec.id;
+  const animNames = Object.keys(charSpec.animations ?? {});
+  state.activeAnimName =
+    preferredAnimName && charSpec.animations?.[preferredAnimName]
+      ? preferredAnimName
+      : animNames[0] ?? "default";
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  state.selectedBoneId = charSpec.bones[1]?.id ?? charSpec.bones[0]?.id ?? null;
+  state.selectedSlotId = charSpec.slots[0]?.id ?? null;
+  state.selectedKey = null;
+  notify("full");
+}
+
+export function upsertBoneKeyAtFrame(
+  anim: AnimationSpec,
+  boneId: string,
+  frame: number,
+  patch: Partial<Omit<BoneKeyframe, "frame">>,
+  options?: { aiEdited?: boolean },
+): void {
+  anim.boneTracks = anim.boneTracks ?? {};
+  const list = [...(anim.boneTracks[boneId] ?? [])];
+  const existing = list.find((k) => k.frame === frame);
+  if (existing) {
+    Object.assign(existing, patch);
+    if (options?.aiEdited === true) {
+      existing._aiEdited = true;
+    } else if (options?.aiEdited === false) {
+      delete existing._aiEdited;
+    }
+  } else {
+    const created: BoneKeyframe = {
+      frame,
+      x: 0,
+      y: 0,
+      rot: 0,
+      sx: 1,
+      sy: 1,
+      ease: "cubic-out",
+      ...patch,
+    };
+    if (options?.aiEdited === true) {
+      created._aiEdited = true;
+    }
+    list.push(created);
+    list.sort((a, b) => a.frame - b.frame);
+  }
+  anim.boneTracks[boneId] = list;
+}
+
+export function upsertMeshVertexAtFrame(
+  anim: AnimationSpec,
+  slotId: string,
+  frame: number,
+  c: number,
+  r: number,
+  dx: number,
+  dy: number,
+  cols = 4,
+  rows = 4,
+  options?: { ease?: EaseType; aiEdited?: boolean },
+): void {
+  anim.meshTracks = anim.meshTracks ?? {};
+  const existingKeys: MeshKeyframe[] = anim.meshTracks[slotId] ?? [];
+  const hasFrame = existingKeys.some((k) => k.frame === frame);
+  const baseOffsets = hasFrame
+    ? []
+    : sampleMeshTrack(existingKeys, frame, cols, rows);
+
+  const merged = new Map<string, { c: number; r: number; dx: number; dy: number }>();
+  for (const pt of baseOffsets) {
+    merged.set(`${pt.c}_${pt.r}`, pt);
+  }
+  merged.set(`${c}_${r}`, { c, r, dx, dy });
+
+  anim.meshTracks[slotId] = upsertMeshKeyframeOffsets(
+    existingKeys,
+    frame,
+    Array.from(merged.values()),
+    {
+      ease: options?.ease,
+      aiEdited: options?.aiEdited ?? false,
+    },
+  );
+}
+
+export function upsertSlotOrderKeyAtFrame(
+  anim: AnimationSpec,
+  slotId: string,
+  frame: number,
+  zOrder: number,
+  ease: EaseType = "stepped",
+  aiEdited = false,
+): void {
+  anim.slotOrderTracks = anim.slotOrderTracks ?? {};
+  const list: SlotOrderKeyframe[] = [...(anim.slotOrderTracks[slotId] ?? [])];
+  const existing = list.find((k) => k.frame === frame);
+  if (existing) {
+    existing.zOrder = zOrder;
+    existing.ease = ease;
+    if (aiEdited) {
+      existing._aiEdited = true;
+    } else {
+      delete existing._aiEdited;
+    }
+  } else {
+    const created: SlotOrderKeyframe = { frame, zOrder, ease };
+    if (aiEdited) created._aiEdited = true;
+    list.push(created);
+    list.sort((a, b) => a.frame - b.frame);
+  }
+  anim.slotOrderTracks[slotId] = list;
+}
+
+export function upsertBoxKeyAtFrame(
+  box: CollisionBoxTrack,
+  frame: number,
+  patch: Partial<Omit<BoxKeyframe, "frame">>,
+): void {
+  box.keys = box.keys ?? [];
+  const existing = box.keys.find((k) => k.frame === frame);
+  if (existing) {
+    Object.assign(existing, patch);
+  } else {
+    const sorted = [...box.keys].sort((a, b) => a.frame - b.frame);
+    let prev: BoxKeyframe | undefined;
+    for (const k of sorted) {
+      if (k.frame <= frame) prev = k;
+    }
+    const base = prev ?? { frame, active: true, x: 0, y: 0, w: 48, h: 48 };
+    box.keys.push({
+      ...base,
+      frame,
+      ...patch,
+    });
+    box.keys.sort((a, b) => a.frame - b.frame);
+  }
+}
+
+export function deleteSelectedKey(): boolean {
+  const anim = getAnim();
+  const sel = state.selectedKey;
+  if (!anim || !sel) return false;
+
+  if (sel.kind === "bone") {
+    const track = anim.boneTracks?.[sel.targetId];
+    if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    track.splice(sel.index, 1);
+  } else if (sel.kind === "mesh") {
+    const track = anim.meshTracks?.[sel.targetId];
+    if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    track.splice(sel.index, 1);
+  } else if (sel.kind === "slotOrder") {
+    const track = anim.slotOrderTracks?.[sel.targetId];
+    if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    track.splice(sel.index, 1);
+  } else if (sel.kind === "box") {
+    const box = anim.boxes?.find((b) => b.id === sel.targetId);
+    if (!box?.keys || sel.index < 0 || sel.index >= box.keys.length) return false;
+    box.keys.splice(sel.index, 1);
+  } else if (sel.kind === "event") {
+    if (!anim.events || sel.index < 0 || sel.index >= anim.events.length) return false;
+    anim.events.splice(sel.index, 1);
+  }
+
+  state.selectedKey = null;
+  notify("full");
+  return true;
+}
+
+export function isBoneAiEdited(anim: AnimationSpec | null, boneId: string): boolean {
+  if (!anim) return false;
+  return Boolean(anim.boneTracks?.[boneId]?.some((k) => k._aiEdited === true));
+}
+
+export function isSlotAiEdited(anim: AnimationSpec | null, slotId: string): boolean {
+  if (!anim) return false;
+  const meshEdited = Boolean(
+    anim.meshTracks?.[slotId]?.some((k) => k._aiEdited === true),
+  );
+  const orderEdited = Boolean(
+    anim.slotOrderTracks?.[slotId]?.some((k) => k._aiEdited === true),
+  );
+  return meshEdited || orderEdited;
+}
