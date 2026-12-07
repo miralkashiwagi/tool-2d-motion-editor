@@ -188,6 +188,18 @@ function createMockD1(options?: {
     }
 
     if (
+      norm === "UPDATE characters SET rig_json = ?, updated_at = ? WHERE id = ?"
+    ) {
+      const [rig_json, updated_at, id] = params as [string, string, string];
+      const existing = characters.get(id);
+      if (existing) {
+        existing.rig_json = rig_json;
+        existing.updated_at = updated_at;
+      }
+      return [];
+    }
+
+    if (
       norm.startsWith(
         "SELECT r2_key FROM animations WHERE character_id = ? AND name = ?",
       )
@@ -930,6 +942,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "list_revisions",
       "get_motion_diff",
       "get_export_payload",
+      "upload_part_asset",
     ]);
 
     const callTool = async (name: string, args: Record<string, unknown>) => {
@@ -2147,5 +2160,380 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(legacyDiffRes.structuredContent.rigDiff).toBeUndefined();
     expect(legacyDiffRes.content[0].text).toContain("## Slot Order Tracks");
     expect(legacyDiffRes.content[0].text).toContain("`slot_wing`: added [10F]");
+  });
+
+  it("attaches part image assets via HTTP POST (raw binary and multipart) and preserves animations", async () => {
+    const events: SyncChangeEvent[] = [];
+    const mockStub = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === "/broadcast" && req.method === "POST") {
+          events.push((await req.json()) as SyncChangeEvent);
+          return new Response(JSON.stringify({ ok: true, delivered: 1 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    } as unknown as DurableObjectStub;
+
+    const env: Env = {
+      ...createTestEnv(),
+      SYNC_HUB: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => mockStub,
+      } as unknown as DurableObjectNamespace,
+    };
+
+    const dragon = createSampleDragon();
+    const createRes = await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+    expect(createRes.status).toBe(201);
+    events.length = 0;
+
+    // 1. Raw binary PNG upload with query params
+    const pngBytes1 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02, 0x03]);
+    const rawRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/parts/wing_front/asset?filename=wing_v1.png&w=180&h=110",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "image/png",
+          "x-client-id": "tab-asset-1",
+        },
+        body: pngBytes1,
+      },
+    );
+    expect(rawRes.status).toBe(201);
+    const rawJson = (await rawRes.json()) as {
+      characterId: string;
+      partId: string;
+      r2Key: string;
+      contentType: string;
+      size: number;
+      part: { r2Key?: string; file?: string; w: number; h: number };
+    };
+    expect(rawJson.characterId).toBe("enemy_dragon");
+    expect(rawJson.partId).toBe("wing_front");
+    expect(rawJson.contentType).toBe("image/png");
+    expect(rawJson.size).toBe(pngBytes1.byteLength);
+    expect(rawJson.r2Key).toBe(
+      "projects/proj_test/characters/enemy_dragon/parts/wing_v1.png",
+    );
+    expect(rawJson.part.r2Key).toBe(rawJson.r2Key);
+    expect(rawJson.part.file).toBe("wing_v1.png");
+    expect(rawJson.part.w).toBe(180);
+    expect(rawJson.part.h).toBe(110);
+
+    // Verify GET /api/assets/{r2Key} returns the uploaded PNG
+    const getAssetRes1 = await callWorker(env, `/api/assets/${rawJson.r2Key}`);
+    expect(getAssetRes1.status).toBe(200);
+    expect(getAssetRes1.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await getAssetRes1.arrayBuffer())).toEqual(pngBytes1);
+
+    // 2. Multipart form-data upload replacing the part asset and cleaning up old key
+    const pngBytes2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0a, 0x0b]);
+    const form = new FormData();
+    form.append(
+      "file",
+      new File([pngBytes2], "wing_v2.png", { type: "image/png" }),
+    );
+    form.append("w", "200");
+    form.append("h", "120");
+    const multiRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/parts/wing_front/asset",
+      {
+        method: "POST",
+        headers: { "x-client-id": "tab-asset-2" },
+        body: form,
+      },
+    );
+    expect(multiRes.status).toBe(201);
+    const multiJson = (await multiRes.json()) as {
+      r2Key: string;
+      contentType: string;
+      size: number;
+      part: { r2Key?: string; file?: string; w: number; h: number };
+    };
+    expect(multiJson.r2Key).toBe(
+      "projects/proj_test/characters/enemy_dragon/parts/wing_v2.png",
+    );
+    expect(multiJson.part.r2Key).toBe(multiJson.r2Key);
+    expect(multiJson.part.w).toBe(200);
+    expect(multiJson.part.h).toBe(120);
+
+    // Old unreferenced key should be deleted; new key is readable
+    const oldAssetRes = await callWorker(env, `/api/assets/${rawJson.r2Key}`);
+    expect(oldAssetRes.status).toBe(404);
+    const newAssetRes = await callWorker(env, `/api/assets/${multiJson.r2Key}`);
+    expect(newAssetRes.status).toBe(200);
+    expect(new Uint8Array(await newAssetRes.arrayBuffer())).toEqual(pngBytes2);
+
+    // Character GET reflects updated part r2Key and preserves animations
+    const charRes = await callWorker(env, "/api/characters/enemy_dragon");
+    expect(charRes.status).toBe(200);
+    const charJson = (await charRes.json()) as { character: CharacterSpec };
+    expect(charJson.character.parts.wing_front.r2Key).toBe(multiJson.r2Key);
+    expect(charJson.character.animations.idle).toBeDefined();
+    expect(charJson.character.animations.idle.durationFrames).toBe(40);
+
+    // SyncHub events include asset.updated + character.updated for both uploads
+    expect(events).toHaveLength(4);
+    expect(events[0]).toMatchObject({
+      type: "asset.updated",
+      assetKey: rawJson.r2Key,
+      source: "human",
+      clientId: "tab-asset-1",
+    });
+    expect(events[1]).toMatchObject({
+      type: "character.updated",
+      characterId: "enemy_dragon",
+      source: "human",
+      clientId: "tab-asset-1",
+    });
+    expect(events[2]).toMatchObject({
+      type: "asset.updated",
+      assetKey: multiJson.r2Key,
+      source: "human",
+      clientId: "tab-asset-2",
+    });
+    expect(events[3]).toMatchObject({
+      type: "character.updated",
+      characterId: "enemy_dragon",
+      source: "human",
+      clientId: "tab-asset-2",
+    });
+
+    // 3. 404 for unknown character or unknown part, 400 for non-image MIME type
+    const missingCharRes = await callWorker(
+      env,
+      "/api/characters/no_such_char/parts/wing_front/asset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "image/png" },
+        body: pngBytes1,
+      },
+    );
+    expect(missingCharRes.status).toBe(404);
+
+    const missingPartRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/parts/no_such_part/asset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "image/png" },
+        body: pngBytes1,
+      },
+    );
+    expect(missingPartRes.status).toBe(404);
+
+    const badMimeRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/parts/wing_front/asset",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: pngBytes1,
+      },
+    );
+    expect(badMimeRes.status).toBe(400);
+  });
+
+  it("uploads lightweight SVG and base64 PNG via MCP upload_part_asset and enforces size and MIME limits", async () => {
+    const events: SyncChangeEvent[] = [];
+    const mockStub = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === "/broadcast" && req.method === "POST") {
+          events.push((await req.json()) as SyncChangeEvent);
+          return new Response(JSON.stringify({ ok: true, delivered: 1 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    } as unknown as DurableObjectStub;
+
+    const env: Env = {
+      ...createTestEnv(),
+      SYNC_HUB: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => mockStub,
+      } as unknown as DurableObjectNamespace,
+    };
+
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(createSampleDragon()),
+    });
+    events.length = 0;
+
+    const callMcpRaw = async (
+      targetEnv: Env,
+      name: string,
+      args: Record<string, unknown>,
+    ) => {
+      const res = await callWorker(targetEnv, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    // 1. SVG text upload
+    const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24"/></svg>';
+    const svgRes = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "body",
+      svg: svgMarkup,
+      w: 64,
+      h: 64,
+    });
+    expect(svgRes.result.isError).not.toBe(true);
+    const svgKey = svgRes.result.structuredContent?.r2Key as string;
+    expect(svgKey).toBe(
+      "projects/proj_test/characters/enemy_dragon/parts/body.svg",
+    );
+    expect(svgRes.result.structuredContent?.contentType).toBe("image/svg+xml");
+
+    // 2. Data URI Base64 PNG upload
+    const tinyPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const tinyPngBase64 = Buffer.from(tinyPngBytes).toString("base64");
+    const pngRes = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+      dataBase64: `data:image/png;base64,${tinyPngBase64}`,
+      filename: "wing_mcp.png",
+    });
+    expect(pngRes.result.isError).not.toBe(true);
+    const pngKey = pngRes.result.structuredContent?.r2Key as string;
+    expect(pngKey).toBe(
+      "projects/proj_test/characters/enemy_dragon/parts/wing_mcp.png",
+    );
+    expect(pngRes.result.structuredContent?.contentType).toBe("image/png");
+
+    // Verify get_character_rig and GET /api/assets/{r2Key}
+    const rigRes = await callMcpRaw(env, "get_character_rig", {
+      characterId: "enemy_dragon",
+    });
+    expect(rigRes.result.isError).not.toBe(true);
+    const rigParts = rigRes.result.structuredContent?.parts as Record<
+      string,
+      { r2Key?: string; w: number; h: number }
+    >;
+    expect(rigParts.body.r2Key).toBe(svgKey);
+    expect(rigParts.body.w).toBe(64);
+    expect(rigParts.wing_front.r2Key).toBe(pngKey);
+
+    const getSvgAsset = await callWorker(env, `/api/assets/${svgKey}`);
+    expect(getSvgAsset.status).toBe(200);
+    expect(getSvgAsset.headers.get("Content-Type")).toBe("image/svg+xml");
+    expect(await getSvgAsset.text()).toBe(svgMarkup);
+
+    const getPngAsset = await callWorker(env, `/api/assets/${pngKey}`);
+    expect(getPngAsset.status).toBe(200);
+    expect(getPngAsset.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await getPngAsset.arrayBuffer())).toEqual(tinyPngBytes);
+
+    // Verify SyncHub AI events
+    expect(events).toHaveLength(4);
+    expect(events[0]).toMatchObject({
+      type: "asset.updated",
+      assetKey: svgKey,
+      source: "ai",
+    });
+    expect(events[1]).toMatchObject({
+      type: "character.updated",
+      characterId: "enemy_dragon",
+      source: "ai",
+    });
+    expect(events[2]).toMatchObject({
+      type: "asset.updated",
+      assetKey: pngKey,
+      source: "ai",
+    });
+    expect(events[3]).toMatchObject({
+      type: "character.updated",
+      characterId: "enemy_dragon",
+      source: "ai",
+    });
+
+    // 3. Rejects payloads over 64KB default limit with HTTP API / Web UI guidance
+    const oversizedBytes = new Uint8Array(64 * 1024 + 1);
+    const oversizedRes = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+      dataBase64: Buffer.from(oversizedBytes).toString("base64"),
+      contentType: "image/png",
+    });
+    expect(oversizedRes.result.isError).toBe(true);
+    expect(oversizedRes.result.content[0]?.text).toContain(
+      "exceeds MCP lightweight upload limit (65536 bytes)",
+    );
+    expect(oversizedRes.result.content[0]?.text).toContain(
+      "POST /api/characters/enemy_dragon/parts/wing_front/asset",
+    );
+    expect(oversizedRes.result.content[0]?.text).toContain("Web UI");
+
+    // 4. Respects custom MAX_MCP_ASSET_BYTES
+    const customLimitEnv: Env = { ...env, MAX_MCP_ASSET_BYTES: "2048" };
+    const overCustomBytes = new Uint8Array(2049);
+    const overCustomRes = await callMcpRaw(customLimitEnv, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+      dataBase64: Buffer.from(overCustomBytes).toString("base64"),
+      contentType: "image/png",
+    });
+    expect(overCustomRes.result.isError).toBe(true);
+    expect(overCustomRes.result.content[0]?.text).toContain("(2048 bytes)");
+
+    // 5. Rejects non-image MIME types and invalid inputs
+    const badMimeMcp = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+      dataBase64: tinyPngBase64,
+      contentType: "application/octet-stream",
+    });
+    expect(badMimeMcp.result.isError).toBe(true);
+    expect(badMimeMcp.result.content[0]?.text).toContain(
+      "Unsupported image contentType: application/octet-stream",
+    );
+
+    const bothProvidedMcp = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+      svg: "<svg/>",
+      dataBase64: tinyPngBase64,
+    });
+    expect(bothProvidedMcp.result.isError).toBe(true);
+
+    const neitherProvidedMcp = await callMcpRaw(env, "upload_part_asset", {
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+    });
+    expect(neitherProvidedMcp.result.isError).toBe(true);
   });
 });

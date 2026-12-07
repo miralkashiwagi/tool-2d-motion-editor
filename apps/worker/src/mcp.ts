@@ -24,6 +24,7 @@ import {
   type SlotSpec,
 } from "@motion-editor/shared";
 import {
+  attachPartAsset,
   createSnapshot,
   getAnimation,
   getCharacter,
@@ -31,6 +32,8 @@ import {
   listCharacters,
   listRevisions,
   putAnimation,
+  resolveMaxMcpAssetBytes,
+  StorageError,
   upsertCharacter,
   type Env,
 } from "./storage";
@@ -407,6 +410,46 @@ const MCP_TOOLS = [
         animationName: { type: "string" },
       },
       required: ["characterId", "animationName"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upload_part_asset",
+    description:
+      "Attach a lightweight image asset (SVG text or base64-encoded PNG/WebP/JPEG/GIF, default limit 64KB) to an existing character part. To avoid token bloat, larger images (>64KB) are rejected—use HTTP POST /api/characters/{characterId}/parts/{partId}/asset or the Web UI instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string", description: "Target character ID" },
+        partId: { type: "string", description: "Target part ID" },
+        svg: {
+          type: "string",
+          description: "Raw SVG markup text (specify either svg or dataBase64, not both)",
+        },
+        dataBase64: {
+          type: "string",
+          description:
+            "Base64-encoded image bytes or data:<mime>;base64,... URI (specify either svg or dataBase64, not both)",
+        },
+        contentType: {
+          type: "string",
+          description:
+            "Optional image MIME type (image/png, image/webp, image/jpeg, image/gif, image/svg+xml)",
+        },
+        filename: {
+          type: "string",
+          description: "Optional asset filename (e.g. wing_front.png)",
+        },
+        w: {
+          type: "number",
+          description: "Optional positive width override",
+        },
+        h: {
+          type: "number",
+          description: "Optional positive height override",
+        },
+      },
+      required: ["characterId", "partId"],
       additionalProperties: false,
     },
   },
@@ -1397,6 +1440,148 @@ async function handleGetExportPayload(
   });
 }
 
+function decodeBase64ToBytes(raw: string): Uint8Array | null {
+  const compact = raw.replace(/\s+/g, "");
+  if (!compact) return null;
+  try {
+    const binary = atob(compact);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function handleUploadPartAsset(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const partId = typeof args.partId === "string" ? args.partId.trim() : "";
+  if (!characterId || !partId) {
+    return toolError("characterId and partId are required.");
+  }
+
+  if (args.svg !== undefined && typeof args.svg !== "string") {
+    return toolError("svg must be a string.");
+  }
+  if (args.dataBase64 !== undefined && typeof args.dataBase64 !== "string") {
+    return toolError("dataBase64 must be a string.");
+  }
+
+  const hasSvg = typeof args.svg === "string" && args.svg.trim().length > 0;
+  const hasBase64 =
+    typeof args.dataBase64 === "string" && args.dataBase64.trim().length > 0;
+
+  if (
+    (args.svg !== undefined && args.dataBase64 !== undefined) ||
+    (hasSvg && hasBase64)
+  ) {
+    return toolError("Provide either 'svg' or 'dataBase64', not both.");
+  }
+  if (!hasSvg && !hasBase64) {
+    return toolError(
+      "Either 'svg' or 'dataBase64' must be provided as a non-empty string.",
+    );
+  }
+
+  const maxBytes = resolveMaxMcpAssetBytes(env);
+  let bytes: Uint8Array;
+  let contentType =
+    typeof args.contentType === "string" && args.contentType.trim()
+      ? args.contentType.trim()
+      : undefined;
+
+  if (hasSvg) {
+    bytes = new TextEncoder().encode(args.svg as string);
+    contentType = "image/svg+xml";
+  } else {
+    const trimmed = (args.dataBase64 as string).trim();
+    const dataUriMatch = trimmed.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
+    let base64Payload = trimmed;
+    if (dataUriMatch) {
+      if (!contentType) {
+        contentType = dataUriMatch[1].trim();
+      }
+      base64Payload = dataUriMatch[2];
+    }
+    const decoded = decodeBase64ToBytes(base64Payload);
+    if (!decoded) {
+      return toolError("Invalid base64 image payload.");
+    }
+    bytes = decoded;
+  }
+
+  if (bytes.byteLength > maxBytes) {
+    return toolError(
+      `Asset size (${bytes.byteLength} bytes) exceeds MCP lightweight upload limit (${maxBytes} bytes). Compress/resize the image, use SVG, or upload via HTTP POST /api/characters/${characterId}/parts/${partId}/asset or the Web UI instead.`,
+    );
+  }
+
+  const filename =
+    typeof args.filename === "string" && args.filename.trim()
+      ? args.filename.trim()
+      : undefined;
+  const w =
+    typeof args.w === "number" && Number.isFinite(args.w) && args.w > 0
+      ? args.w
+      : undefined;
+  const h =
+    typeof args.h === "number" && Number.isFinite(args.h) && args.h > 0
+      ? args.h
+      : undefined;
+
+  let result;
+  try {
+    result = await attachPartAsset(env, {
+      characterId,
+      partId,
+      body: bytes,
+      contentType,
+      filename,
+      w,
+      h,
+      maxBytes,
+    });
+  } catch (err) {
+    if (err instanceof StorageError) {
+      return toolError(err.message);
+    }
+    throw err;
+  }
+
+  const updatedAt = new Date().toISOString();
+  await notifySyncHub(env, {
+    type: "asset.updated",
+    assetKey: result.r2Key,
+    updatedAt,
+    source: "ai",
+  });
+  await notifySyncHub(env, {
+    type: "character.updated",
+    characterId: result.characterId,
+    updatedAt,
+    source: "ai",
+  });
+
+  return toolSuccess(
+    `Attached ${result.contentType} (${result.size} bytes) to part "${result.partId}" of character "${result.characterId}" (${result.r2Key}).`,
+    {
+      characterId: result.characterId,
+      partId: result.partId,
+      r2Key: result.r2Key,
+      contentType: result.contentType,
+      size: result.size,
+      maxMcpAssetBytes: maxBytes,
+      part: result.part,
+    },
+  );
+}
+
 async function dispatchToolCall(
   env: Env,
   name: string,
@@ -1425,6 +1610,8 @@ async function dispatchToolCall(
       return handleGetMotionDiff(env, args);
     case "get_export_payload":
       return handleGetExportPayload(env, args);
+    case "upload_part_asset":
+      return handleUploadPartAsset(env, args);
     default:
       return toolError(`Unknown MCP tool: ${name}`);
   }

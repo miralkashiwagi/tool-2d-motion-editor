@@ -138,3 +138,27 @@ Remote MCP (motion-editor) でキャラクター `sky_wyvern` / アニメーシ�
 ```
 
 > **削除操作について（ツール側のみ削除）**: Web UI ヘッダーのキャラ／アニメ横にある「削除」ボタンは、ツール側（Cloudflare D1 およびブラウザの `localStorage`）のデータのみを削除します。ゲームリポジトリ側のファイルには一切影響しません（MCP ツールには削除コマンドを公開していません）。
+
+### 4.3 パーツ画像の登録（MCP 軽量登録 vs HTTP API）
+
+キャラクターの各パーツへの画像登録は、画像サイズと用途に応じて使い分けます。
+
+- **MCP `upload_part_asset`（デフォルト上限 64KB）**:
+  - トークン肥大化を防ぐため、軽量な SVG テキストまたは Base64 画像（PNG / WebP / JPEG / GIF、環境変数 `MAX_MCP_ASSET_BYTES` で調整可）のみを受け付けます。
+- **HTTP API `POST /api/characters/:id/parts/:partId/asset` / Web UI（D1 単一行上限 900KB まで）**:
+  - 64KB を超える高解像度パーツ画像やローカルファイルのアップロードに使用します。`multipart/form-data` と生バイナリの両方に対応しています。
+
+```bash
+# multipart/form-data でアップロードする例
+curl -X POST "https://YOUR_WORKER_URL/api/characters/sky_wyvern/parts/wing_front/asset" \
+  -H "Authorization: Bearer YOUR_API_AUTH_TOKEN" \
+  -F "file=@./assets/wing_front.png;type=image/png" \
+  -F "w=128" \
+  -F "h=96"
+
+# 生バイナリでアップロードする例（任意クエリ: filename, w, h）
+curl -X POST "https://YOUR_WORKER_URL/api/characters/sky_wyvern/parts/wing_front/asset?filename=wing_front.png&w=128&h=96" \
+  -H "Authorization: Bearer YOUR_API_AUTH_TOKEN" \
+  -H "Content-Type: image/png" \
+  --data-binary "@./assets/wing_front.png"
+```

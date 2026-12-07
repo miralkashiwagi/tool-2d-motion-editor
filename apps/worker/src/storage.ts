@@ -4,9 +4,11 @@ import {
   type AnimationSpec,
   type CharacterRigSnapshot,
   type CharacterSpec,
+  type PartSpec,
 } from "@motion-editor/shared";
 
 export const MAX_D1_ASSET_BYTES = 900 * 1024;
+export const DEFAULT_MAX_MCP_ASSET_BYTES = 64 * 1024;
 
 export interface Env {
   DB: D1Database;
@@ -15,6 +17,7 @@ export interface Env {
   REQUIRE_AUTH?: string;
   ALLOW_UNAUTHENTICATED?: string;
   MAX_REVISIONS_PER_ANIMATION?: string;
+  MAX_MCP_ASSET_BYTES?: string;
   ASSETS?: Fetcher;
   SYNC_HUB?: DurableObjectNamespace;
 }
@@ -218,6 +221,17 @@ export function resolveMaxRevisions(env: Env): number {
     }
   }
   return 20;
+}
+
+export function resolveMaxMcpAssetBytes(env: Env): number {
+  const raw = env.MAX_MCP_ASSET_BYTES;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(MAX_D1_ASSET_BYTES, Math.max(1024, Math.floor(parsed)));
+    }
+  }
+  return DEFAULT_MAX_MCP_ASSET_BYTES;
 }
 
 let lastSnapshotMs = 0;
@@ -939,6 +953,141 @@ export async function putAsset(
   const cleanKey = sanitizeSegment(key);
   const resolvedType = contentType || guessMimeType(cleanKey);
   return putD1Object(env, cleanKey, body, resolvedType);
+}
+
+const ALLOWED_IMAGE_MIME_EXTENSIONS = new Map<string, string>([
+  ["image/png", "png"],
+  ["image/webp", "webp"],
+  ["image/jpeg", "jpg"],
+  ["image/gif", "gif"],
+  ["image/svg+xml", "svg"],
+]);
+
+export async function attachPartAsset(
+  env: Env,
+  options: {
+    characterId: string;
+    partId: string;
+    body: ArrayBuffer | Uint8Array;
+    contentType?: string;
+    filename?: string;
+    w?: number;
+    h?: number;
+    maxBytes?: number;
+  },
+): Promise<{
+  characterId: string;
+  partId: string;
+  r2Key: string;
+  contentType: string;
+  size: number;
+  part: PartSpec;
+}> {
+  const { characterId, partId } = options;
+  const character = await getCharacter(env, characterId);
+  if (!character) {
+    throw new StorageError(404, `Character not found: ${characterId}`);
+  }
+
+  const existingPart = character.parts?.[partId];
+  if (!existingPart) {
+    throw new StorageError(404, `Part not found: ${characterId}/${partId}`);
+  }
+
+  const bytes = toUint8Array(options.body);
+  if (bytes.byteLength === 0) {
+    throw new StorageError(400, "Asset payload is empty.");
+  }
+
+  if (options.maxBytes !== undefined && bytes.byteLength > options.maxBytes) {
+    throw new StorageError(
+      413,
+      `Asset size (${bytes.byteLength} bytes) exceeds limit (${options.maxBytes} bytes).`,
+    );
+  }
+
+  const rawContentType = options.contentType?.trim();
+  const resolvedContentType = rawContentType
+    ? rawContentType.split(";")[0].trim().toLowerCase()
+    : guessMimeType(options.filename?.trim() ?? "").toLowerCase();
+
+  const ext = ALLOWED_IMAGE_MIME_EXTENSIONS.get(resolvedContentType);
+  if (!ext) {
+    throw new StorageError(
+      400,
+      `Unsupported image contentType: ${resolvedContentType}. Allowed: image/png, image/webp, image/jpeg, image/gif, image/svg+xml.`,
+    );
+  }
+
+  const filename =
+    options.filename?.trim() || `${sanitizeSegment(partId)}.${ext}`;
+  const projectId = character.projectId || resolveDefaultProjectId(env);
+  const r2Key = partAssetKey(projectId, character.id, filename);
+
+  const stored = await putAsset(env, r2Key, bytes, resolvedContentType);
+
+  const updatedPart: PartSpec = {
+    ...existingPart,
+    r2Key: stored.key,
+    file: filename,
+    ...(typeof options.w === "number" &&
+    Number.isFinite(options.w) &&
+    options.w > 0
+      ? { w: options.w }
+      : {}),
+    ...(typeof options.h === "number" &&
+    Number.isFinite(options.h) &&
+    options.h > 0
+      ? { h: options.h }
+      : {}),
+  };
+
+  const updatedParts: Record<string, PartSpec> = {
+    ...character.parts,
+    [partId]: updatedPart,
+  };
+
+  const rigOnly = {
+    id: character.id,
+    projectId,
+    name: character.name,
+    ...(character.archetypeHint !== undefined
+      ? { archetypeHint: character.archetypeHint }
+      : {}),
+    ...(character.notes !== undefined ? { notes: character.notes } : {}),
+    fps: character.fps || 60,
+    facing: character.facing || "right",
+    parts: updatedParts,
+    bones: character.bones ?? [],
+    slots: character.slots ?? [],
+  };
+
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    "UPDATE characters SET rig_json = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(JSON.stringify(rigOnly), now, character.id)
+    .run();
+
+  const oldR2Key = existingPart.r2Key;
+  if (oldR2Key && oldR2Key !== stored.key) {
+    const stillReferenced = Object.entries(updatedParts).some(
+      ([otherPartId, part]) =>
+        otherPartId !== partId && part?.r2Key === oldR2Key,
+    );
+    if (!stillReferenced) {
+      await deleteR2Keys(env, [oldR2Key]);
+    }
+  }
+
+  return {
+    characterId: character.id,
+    partId,
+    r2Key: stored.key,
+    contentType: stored.contentType,
+    size: stored.size,
+    part: updatedPart,
+  };
 }
 
 export async function getAsset(

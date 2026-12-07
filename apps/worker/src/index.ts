@@ -7,6 +7,7 @@ import { authorizeRequest } from "./auth";
 import { handleMcpRequest } from "./mcp";
 import { notifySyncHub } from "./syncHub";
 import {
+  attachPartAsset,
   createSnapshot,
   deleteAnimation,
   deleteCharacter,
@@ -71,6 +72,17 @@ function isFileLike(value: unknown): value is Blob & { name?: string } {
     "arrayBuffer" in value &&
     typeof (value as Blob).arrayBuffer === "function"
   );
+}
+
+function parseOptionalDimension(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
 }
 
 async function handleRoute(request: Request, env: Env): Promise<Response> {
@@ -378,6 +390,71 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
         ...result,
       });
     }
+  }
+
+  const partAssetMatch = pathname.match(
+    /^\/api\/characters\/([^/]+)\/parts\/([^/]+)\/asset$/,
+  );
+  if (partAssetMatch && method === "POST") {
+    const charId = decodeURIComponent(partAssetMatch[1]);
+    const partId = decodeURIComponent(partAssetMatch[2]);
+    const reqContentType = (
+      request.headers.get("content-type") || ""
+    ).toLowerCase();
+
+    let body: ArrayBuffer;
+    let assetContentType: string | undefined;
+    let filename = url.searchParams.get("filename")?.trim() || undefined;
+    let w = parseOptionalDimension(url.searchParams.get("w"));
+    let h = parseOptionalDimension(url.searchParams.get("h"));
+
+    if (reqContentType.includes("multipart/form-data")) {
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!isFileLike(file)) {
+        throw new StorageError(
+          400,
+          "Multipart form-data must include a 'file' field.",
+        );
+      }
+      const formFilename = form.get("filename");
+      if (typeof formFilename === "string" && formFilename.trim()) {
+        filename = formFilename.trim();
+      } else if (!filename && file.name) {
+        filename = file.name;
+      }
+      const formType = form.get("contentType");
+      assetContentType =
+        (typeof formType === "string" && formType.trim()) ||
+        (file.type ? file.type : undefined);
+      const formW = parseOptionalDimension(form.get("w"));
+      if (formW !== undefined) w = formW;
+      const formH = parseOptionalDimension(form.get("h"));
+      if (formH !== undefined) h = formH;
+      body = await file.arrayBuffer();
+    } else {
+      assetContentType = request.headers.get("content-type") || undefined;
+      body = await request.arrayBuffer();
+    }
+
+    const result = await attachPartAsset(env, {
+      characterId: charId,
+      partId,
+      body,
+      contentType: assetContentType,
+      filename,
+      w,
+      h,
+    });
+    await notifyHuman({
+      type: "asset.updated",
+      assetKey: result.r2Key,
+    });
+    await notifyHuman({
+      type: "character.updated",
+      characterId: result.characterId,
+    });
+    return jsonResponse(result, 201);
   }
 
   const charMatch = pathname.match(/^\/api\/characters\/([^/]+)$/);
