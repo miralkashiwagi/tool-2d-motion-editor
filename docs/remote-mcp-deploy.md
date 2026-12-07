@@ -1,6 +1,6 @@
 # Remote MCP デプロイ & Claude 連携ガイド
 
-本ドキュメントでは、`tool-2d-motion-editor` を Cloudflare Workers + D1 + R2 の **Free Tier** 範囲内でデプロイし、**Claude Code / Claude Desktop** から Remote MCP 経由でモーション確認・差分取得・実装反映を行う手順をまとめます。
+本ドキュメントでは、`tool-2d-motion-editor` を **Cloudflare Workers + D1 のみ（R2 不要・クレジットカード登録不要）** の **Free Tier** 範囲内でデプロイし、**Claude Code / Claude Desktop** から Remote MCP 経由でモーション確認・差分取得・実装反映を行う手順をまとめます。
 
 ---
 
@@ -9,8 +9,7 @@
 | サービス | Free Tier 上限（目安） | 本リポジトリの対策 |
 | --- | --- | --- |
 | **Workers + Static Assets** | 100,000 req/日、CPU 10ms/req | 静的ファイル（`apps/web/dist`）は `[assets]` バインディングで Worker 外配信し、`run_worker_first` を `/api/*`, `/mcp`, `/health` に限定してリクエスト消費を最小化 |
-| **D1** | 5GB ストレージ / 日次読み書き上限あり | メタデータ（プロジェクト / キャラリグ / アニメ索引 / リビジョン索引）のみ保存し、重い JSON・画像本体は R2 へ分離 |
-| **R2** | 10GB ストレージ / 月間 Class A 100万・Class B 1,000万 | `MAX_REVISIONS_PER_ANIMATION = "20"` により、スナップショット作成時に古いリビジョンを D1 と R2 の両方から自動削除（剪定） |
+| **D1** | 5GB ストレージ / 日次読み書き上限あり | メタデータ（プロジェクト / キャラリグ / アニメ索引 / リビジョン索引）と、`assets` テーブルへのアニメーション JSON・スナップショット JSON・パーツ画像（1件 900KB 上限）をまとめて保存。`MAX_REVISIONS_PER_ANIMATION = "20"` により、スナップショット作成時に古いリビジョンを D1 から自動削除（剪定） |
 | **認証** | 単一ユーザー向け Bearer トークン | `REQUIRE_AUTH = "true"`（fail-closed）。`API_AUTH_TOKEN` シークレット未設定時は `/api/*` と `/mcp` を 503 で遮断し、設定時は SHA-256 + `timingSafeEqual` で検証 |
 
 ---
@@ -31,13 +30,7 @@ npx wrangler d1 create motion-editor-db
 npx wrangler d1 execute motion-editor-db --remote --file=schema.sql
 ```
 
-### 2.2 R2 バケット作成
-
-```bash
-npx wrangler r2 bucket create motion-editor-assets
-```
-
-### 2.3 Bearer トークンの生成・登録
+### 2.2 Bearer トークンの生成・登録
 
 ランダムなトークンを生成し、Cloudflare Workers Secret として登録します（ここで生成したトークンは Web UI の「接続設定」および Claude の MCP 設定で使用します）。
 
@@ -49,7 +42,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 npx wrangler secret put API_AUTH_TOKEN
 ```
 
-### 2.4 Web UI のビルドと Worker デプロイ
+### 2.3 Web UI のビルドと Worker デプロイ
 
 リポジトリルートで Web UI をビルドしてから Worker をデプロイします（`wrangler.toml` の `[assets] directory = "../web/dist"` が自動アップロードされます）。
 
@@ -144,4 +137,4 @@ Remote MCP (motion-editor) でキャラクター `sky_wyvern` / アニメーシ�
 `get_export_payload` の最新データ（`keshin-action-2d-v1`）を使ってゲームの実装コードを修正してください。
 ```
 
-> **削除操作について（ツール側のみ削除）**: Web UI ヘッダーのキャラ／アニメ横にある「削除」ボタンは、ツール側（Cloudflare D1 / R2 およびブラウザの `localStorage`）のデータのみを削除します。ゲームリポジトリ側のファイルには一切影響しません（MCP ツールには削除コマンドを公開していません）。
+> **削除操作について（ツール側のみ削除）**: Web UI ヘッダーのキャラ／アニメ横にある「削除」ボタンは、ツール側（Cloudflare D1 およびブラウザの `localStorage`）のデータのみを削除します。ゲームリポジトリ側のファイルには一切影響しません（MCP ツールには削除コマンドを公開していません）。

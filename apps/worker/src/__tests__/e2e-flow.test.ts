@@ -47,11 +47,20 @@ interface MockRevisionRow {
   created_at: string;
 }
 
+interface MockAssetRow {
+  key: string;
+  content_type: string;
+  body: Uint8Array;
+  size: number;
+  updated_at: string;
+}
+
 function createMockD1(): D1Database {
   const projects = new Map<string, MockProjectRow>();
   const characters = new Map<string, MockCharacterRow>();
   const animations = new Map<string, MockAnimationRow>();
   const revisions = new Map<string, MockRevisionRow>();
+  const assets = new Map<string, MockAssetRow>();
 
   const executeQuery = (sql: string, params: unknown[]) => {
     const norm = sql.replace(/\s+/g, " ").trim();
@@ -341,6 +350,52 @@ function createMockD1(): D1Database {
       return [];
     }
 
+    if (norm.startsWith("INSERT INTO assets")) {
+      const [key, content_type, rawBody, size, updated_at] = params as [
+        string,
+        string,
+        ArrayBuffer | Uint8Array | number[],
+        number,
+        string,
+      ];
+      const bytes =
+        rawBody instanceof Uint8Array
+          ? new Uint8Array(rawBody)
+          : rawBody instanceof ArrayBuffer
+            ? new Uint8Array(rawBody)
+            : new Uint8Array(rawBody);
+      assets.set(key, {
+        key,
+        content_type,
+        body: bytes,
+        size,
+        updated_at,
+      });
+      return [];
+    }
+
+    if (
+      norm ===
+      "SELECT key, content_type, body, size, updated_at FROM assets WHERE key = ?"
+    ) {
+      const hit = assets.get(String(params[0]));
+      if (!hit) return [];
+      return [
+        {
+          key: hit.key,
+          content_type: hit.content_type,
+          body: hit.body.slice().buffer,
+          size: hit.size,
+          updated_at: hit.updated_at,
+        },
+      ];
+    }
+
+    if (norm === "DELETE FROM assets WHERE key = ?") {
+      assets.delete(String(params[0]));
+      return [];
+    }
+
     throw new Error(`Mock D1 unsupported query: ${norm}`);
   };
 
@@ -374,80 +429,9 @@ function createMockD1(): D1Database {
   } as unknown as D1Database;
 }
 
-interface StoredR2Entry {
-  bytes: Uint8Array;
-  httpMetadata?: R2HTTPMetadata;
-  etag: string;
-}
-
-function createMockR2(): R2Bucket {
-  const store = new Map<string, StoredR2Entry>();
-
-  const toBytes = async (
-    value: ArrayBuffer | ArrayBufferView | string | ReadableStream | Blob | null,
-  ): Promise<Uint8Array> => {
-    if (value === null) return new Uint8Array(0);
-    if (typeof value === "string") return new TextEncoder().encode(value);
-    if (value instanceof ArrayBuffer) return new Uint8Array(value);
-    if (ArrayBuffer.isView(value)) {
-      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    }
-    if (value instanceof Blob) {
-      return new Uint8Array(await value.arrayBuffer());
-    }
-    return new Uint8Array(await new Response(value).arrayBuffer());
-  };
-
-  return {
-    put: async (
-      key: string,
-      value: ArrayBuffer | ArrayBufferView | string | ReadableStream | Blob | null,
-      options?: R2PutOptions,
-    ) => {
-      const bytes = await toBytes(value);
-      const etag = `etag-${bytes.byteLength}`;
-      const httpMetadata =
-        options?.httpMetadata && !(options.httpMetadata instanceof Headers)
-          ? options.httpMetadata
-          : undefined;
-      store.set(key, { bytes, httpMetadata, etag });
-      return {
-        key,
-        size: bytes.byteLength,
-        etag,
-        httpEtag: etag,
-        httpMetadata,
-      } as unknown as R2Object;
-    },
-    get: async (key: string) => {
-      const entry = store.get(key);
-      if (!entry) return null;
-      const copy = new Uint8Array(entry.bytes);
-      return {
-        key,
-        size: entry.bytes.byteLength,
-        etag: entry.etag,
-        httpEtag: entry.etag,
-        httpMetadata: entry.httpMetadata ?? {},
-        arrayBuffer: async () => copy.buffer.slice(0),
-        text: async () => new TextDecoder("utf-8").decode(copy),
-        json: async <T = unknown>() =>
-          JSON.parse(new TextDecoder("utf-8").decode(copy)) as T,
-      } as unknown as R2ObjectBody;
-    },
-    delete: async (keys: string | string[]) => {
-      const keyList = Array.isArray(keys) ? keys : [keys];
-      for (const k of keyList) {
-        store.delete(k);
-      }
-    },
-  } as unknown as R2Bucket;
-}
-
 function createTestEnv(): Env {
   return {
     DB: createMockD1(),
-    BUCKET: createMockR2(),
     DEFAULT_PROJECT_ID: "proj_m4_e2e",
   };
 }

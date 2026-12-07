@@ -4,9 +4,10 @@ import {
   type CharacterSpec,
 } from "@motion-editor/shared";
 
+export const MAX_D1_ASSET_BYTES = 900 * 1024;
+
 export interface Env {
   DB: D1Database;
-  BUCKET: R2Bucket;
   DEFAULT_PROJECT_ID?: string;
   API_AUTH_TOKEN?: string;
   REQUIRE_AUTH?: string;
@@ -97,6 +98,104 @@ interface RevisionRow {
   note: string | null;
   r2_snapshot_key: string;
   created_at: string;
+}
+
+interface AssetRow {
+  key: string;
+  content_type: string;
+  body: unknown;
+  size: number;
+  updated_at: string;
+}
+
+function toUint8Array(body: ArrayBuffer | Uint8Array | string): Uint8Array {
+  if (typeof body === "string") {
+    return new TextEncoder().encode(body);
+  }
+  if (body instanceof Uint8Array) {
+    return body;
+  }
+  return new Uint8Array(body);
+}
+
+function toArrayBuffer(raw: unknown): ArrayBuffer {
+  if (raw instanceof ArrayBuffer) {
+    return raw;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+    return copy.buffer;
+  }
+  if (Array.isArray(raw)) {
+    return new Uint8Array(raw).buffer;
+  }
+  throw new StorageError(500, "Unexpected BLOB value returned from D1.");
+}
+
+async function putD1Object(
+  env: Env,
+  key: string,
+  body: ArrayBuffer | Uint8Array | string,
+  contentType: string,
+): Promise<{ key: string; contentType: string; size: number }> {
+  const bytes = toUint8Array(body);
+  if (bytes.byteLength > MAX_D1_ASSET_BYTES) {
+    throw new StorageError(
+      413,
+      `Asset size (${bytes.byteLength} bytes) exceeds D1 single-row limit (${MAX_D1_ASSET_BYTES} bytes).`,
+    );
+  }
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO assets (key, content_type, body, size, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       content_type = excluded.content_type,
+       body = excluded.body,
+       size = excluded.size,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(key, contentType, bytes, bytes.byteLength, now)
+    .run();
+
+  return {
+    key,
+    contentType,
+    size: bytes.byteLength,
+  };
+}
+
+async function getD1Object(
+  env: Env,
+  key: string,
+): Promise<{
+  key: string;
+  body: ArrayBuffer;
+  contentType: string;
+  size: number;
+  updatedAt: string;
+} | null> {
+  const row = await env.DB.prepare(
+    "SELECT key, content_type, body, size, updated_at FROM assets WHERE key = ?",
+  )
+    .bind(key)
+    .first<AssetRow>();
+
+  if (!row) return null;
+
+  const body = toArrayBuffer(row.body);
+  return {
+    key: row.key,
+    body,
+    contentType: row.content_type,
+    size: row.size ?? body.byteLength,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function deleteD1Object(env: Env, key: string): Promise<void> {
+  await env.DB.prepare("DELETE FROM assets WHERE key = ?").bind(key).run();
 }
 
 function sanitizeSegment(segment: string): string {
@@ -237,10 +336,13 @@ export async function getCharacter(
     .all<Pick<AnimationRow, "name" | "r2_key">>();
 
   const animations: Record<string, AnimationSpec> = {};
+  const decoder = new TextDecoder("utf-8");
   for (const animRow of animRes.results ?? []) {
-    const obj = await env.BUCKET.get(animRow.r2_key);
+    const obj = await getD1Object(env, animRow.r2_key);
     if (obj) {
-      animations[animRow.name] = JSON.parse(await obj.text()) as AnimationSpec;
+      animations[animRow.name] = JSON.parse(
+        decoder.decode(obj.body),
+      ) as AnimationSpec;
     }
   }
 
@@ -275,9 +377,7 @@ async function saveAnimationForProject(
   const r2Key = animationJsonKey(projectId, characterId, animName);
   const now = new Date().toISOString();
 
-  await env.BUCKET.put(r2Key, JSON.stringify(animation), {
-    httpMetadata: { contentType: "application/json" },
-  });
+  await putD1Object(env, r2Key, JSON.stringify(animation), "application/json");
 
   await env.DB.prepare(
     `INSERT INTO animations (id, character_id, name, r2_key, updated_at)
@@ -373,10 +473,12 @@ export async function getAnimation(
 
   if (!row) return null;
 
-  const obj = await env.BUCKET.get(row.r2_key);
+  const obj = await getD1Object(env, row.r2_key);
   if (!obj) return null;
 
-  return JSON.parse(await obj.text()) as AnimationSpec;
+  return JSON.parse(
+    new TextDecoder("utf-8").decode(obj.body),
+  ) as AnimationSpec;
 }
 
 export async function putAnimation(
@@ -444,9 +546,12 @@ export async function createSnapshot(
     revisionId,
   );
 
-  await env.BUCKET.put(r2SnapshotKey, JSON.stringify(animation), {
-    httpMetadata: { contentType: "application/json" },
-  });
+  await putD1Object(
+    env,
+    r2SnapshotKey,
+    JSON.stringify(animation),
+    "application/json",
+  );
 
   await env.DB.prepare(
     `INSERT INTO revisions (id, character_id, animation_name, source, note, r2_snapshot_key, created_at)
@@ -468,8 +573,8 @@ export async function createSnapshot(
   const others = existing.filter((rev) => rev.id !== revisionId);
   const toPrune = others.slice(Math.max(0, maxRevisions - 1));
   for (const oldRev of toPrune) {
-    if (oldRev.r2SnapshotKey && typeof env.BUCKET.delete === "function") {
-      await env.BUCKET.delete(oldRev.r2SnapshotKey);
+    if (oldRev.r2SnapshotKey) {
+      await deleteD1Object(env, oldRev.r2SnapshotKey);
     }
     await env.DB.prepare("DELETE FROM revisions WHERE id = ?")
       .bind(oldRev.id)
@@ -497,15 +602,17 @@ export async function getRevision(
 
   if (!row) return null;
 
-  const obj = await env.BUCKET.get(row.r2_snapshot_key);
+  const obj = await getD1Object(env, row.r2_snapshot_key);
   if (!obj) {
     throw new StorageError(
       404,
-      `Snapshot object missing in R2: ${row.r2_snapshot_key}`,
+      `Snapshot object missing in D1 assets: ${row.r2_snapshot_key}`,
     );
   }
 
-  const animation = JSON.parse(await obj.text()) as AnimationSpec;
+  const animation = JSON.parse(
+    new TextDecoder("utf-8").decode(obj.body),
+  ) as AnimationSpec;
   const record: RevisionRecord = {
     id: row.id,
     characterId: row.character_id,
@@ -562,15 +669,17 @@ export async function restoreRevision(
 
   if (!row) return null;
 
-  const obj = await env.BUCKET.get(row.r2_snapshot_key);
+  const obj = await getD1Object(env, row.r2_snapshot_key);
   if (!obj) {
     throw new StorageError(
       404,
-      `Snapshot object missing in R2: ${row.r2_snapshot_key}`,
+      `Snapshot object missing in D1 assets: ${row.r2_snapshot_key}`,
     );
   }
 
-  const animation = JSON.parse(await obj.text()) as AnimationSpec;
+  const animation = JSON.parse(
+    new TextDecoder("utf-8").decode(obj.body),
+  ) as AnimationSpec;
   await putAnimation(env, row.character_id, row.animation_name, animation);
 
   return {
@@ -582,11 +691,11 @@ export async function restoreRevision(
 
 async function deleteR2Keys(env: Env, keys: Iterable<string>): Promise<string[]> {
   const unique = Array.from(new Set(keys)).filter((k) => Boolean(k));
-  if (unique.length === 0 || typeof env.BUCKET.delete !== "function") {
+  if (unique.length === 0) {
     return [];
   }
   for (const key of unique) {
-    await env.BUCKET.delete(key);
+    await deleteD1Object(env, key);
   }
   return unique;
 }
@@ -748,19 +857,7 @@ export async function putAsset(
 ): Promise<{ key: string; contentType: string; size: number }> {
   const cleanKey = sanitizeSegment(key);
   const resolvedType = contentType || guessMimeType(cleanKey);
-  const obj = await env.BUCKET.put(cleanKey, body, {
-    httpMetadata: { contentType: resolvedType },
-  });
-  const size =
-    obj?.size ??
-    (typeof body === "string"
-      ? new TextEncoder().encode(body).byteLength
-      : body.byteLength);
-  return {
-    key: cleanKey,
-    contentType: resolvedType,
-    size,
-  };
+  return putD1Object(env, cleanKey, body, resolvedType);
 }
 
 export async function getAsset(
@@ -768,15 +865,13 @@ export async function getAsset(
   key: string,
 ): Promise<StoredAsset | null> {
   const cleanKey = sanitizeSegment(key);
-  const obj = await env.BUCKET.get(cleanKey);
+  const obj = await getD1Object(env, cleanKey);
   if (!obj) return null;
 
-  const body = await obj.arrayBuffer();
   return {
     key: cleanKey,
-    body,
-    contentType: obj.httpMetadata?.contentType || guessMimeType(cleanKey),
-    size: obj.size ?? body.byteLength,
-    etag: obj.httpEtag,
+    body: obj.body,
+    contentType: obj.contentType || guessMimeType(cleanKey),
+    size: obj.size,
   };
 }

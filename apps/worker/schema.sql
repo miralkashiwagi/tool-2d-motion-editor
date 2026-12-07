@@ -32,3 +32,11 @@ CREATE TABLE IF NOT EXISTS revisions (
   r2_snapshot_key TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assets (
+  key TEXT PRIMARY KEY,
+  content_type TEXT NOT NULL,
+  body BLOB NOT NULL,
+  size INTEGER NOT NULL,
+  updated_at TEXT NOT NULL
+);
