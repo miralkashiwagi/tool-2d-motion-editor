@@ -1,10 +1,16 @@
 import type {
   AnimationSpec,
   BoneKeyframe,
+  BoneSpec,
   CollisionBoxTrack,
+  FacingDirection,
   MeshKeyframe,
   MotionEvent,
+  PartSpec,
   PhaseRange,
+  SlotOrderKeyframe,
+  SlotSpec,
+  TransformTRS,
 } from "./types";
 
 export type MotionPhase = PhaseRange;
@@ -27,6 +33,19 @@ export interface MeshTrackDiff {
   addedFrames: number[];
   removedFrames: number[];
   changedFrames: number[];
+}
+
+export interface SlotOrderTrackFrameChange {
+  frame: number;
+  before: Partial<SlotOrderKeyframe>;
+  after: Partial<SlotOrderKeyframe>;
+}
+
+export interface SlotOrderTrackDiff {
+  slotId: string;
+  addedFrames: number[];
+  removedFrames: number[];
+  changedFrames: SlotOrderTrackFrameChange[];
 }
 
 export interface PhaseChange {
@@ -57,6 +76,7 @@ export interface AnimationDiffResult {
   loop?: { before: boolean; after: boolean };
   boneTracks: BoneTrackDiff[];
   meshTracks: MeshTrackDiff[];
+  slotOrderTracks: SlotOrderTrackDiff[];
   phases: {
     added: MotionPhase[];
     removed: MotionPhase[];
@@ -79,6 +99,58 @@ export interface AnimationDiffContext {
   animationName?: string;
   baseLabel?: string;
   targetLabel?: string;
+}
+
+export interface CharacterRigSnapshot {
+  bones: BoneSpec[];
+  slots: SlotSpec[];
+  parts: Record<string, PartSpec>;
+  facing?: FacingDirection;
+  fps?: number;
+}
+
+export interface BoneRigChange {
+  id: string;
+  parentId?: { before: string | null; after: string | null };
+  role?: { before: string; after: string };
+  length?: { before: number; after: number };
+  bindPose?: {
+    before: Partial<TransformTRS>;
+    after: Partial<TransformTRS>;
+  };
+}
+
+export interface PartRigChange {
+  id: string;
+  before: Partial<PartSpec>;
+  after: Partial<PartSpec>;
+}
+
+export interface SlotRigChange {
+  id: string;
+  before: Partial<SlotSpec>;
+  after: Partial<SlotSpec>;
+}
+
+export interface RigDiffResult {
+  hasChanges: boolean;
+  facing?: { before?: FacingDirection; after?: FacingDirection };
+  fps?: { before?: number; after?: number };
+  bones: {
+    added: string[];
+    removed: string[];
+    changed: BoneRigChange[];
+  };
+  parts: {
+    added: string[];
+    removed: string[];
+    changed: PartRigChange[];
+  };
+  slots: {
+    added: string[];
+    removed: string[];
+    changed: SlotRigChange[];
+  };
 }
 
 const EPSILON = 1e-6;
@@ -145,6 +217,24 @@ function sortedNumericUnion(
 ): number[] {
   const frames = new Set<number>([...a.keys(), ...b.keys()]);
   return [...frames].sort((x, y) => x - y);
+}
+
+function indexById<T extends { id: string }>(
+  items: T[] | undefined,
+): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const item of items ?? []) {
+    map.set(item.id, item);
+  }
+  return map;
+}
+
+function sortedMapKeys(
+  a: Map<string, unknown>,
+  b: Map<string, unknown>,
+): string[] {
+  const keys = new Set<string>([...a.keys(), ...b.keys()]);
+  return [...keys].sort((x, y) => x.localeCompare(y));
 }
 
 function diffBoneTrack(
@@ -259,6 +349,61 @@ function diffMeshTrack(
   }
 
   return { partId, addedFrames, removedFrames, changedFrames };
+}
+
+function diffSlotOrderTrack(
+  slotId: string,
+  beforeKeys: SlotOrderKeyframe[] | undefined,
+  afterKeys: SlotOrderKeyframe[] | undefined,
+): SlotOrderTrackDiff | null {
+  const beforeMap = indexByFrame(beforeKeys);
+  const afterMap = indexByFrame(afterKeys);
+  const addedFrames: number[] = [];
+  const removedFrames: number[] = [];
+  const changedFrames: SlotOrderTrackFrameChange[] = [];
+
+  for (const frame of sortedNumericUnion(beforeMap, afterMap)) {
+    const b = beforeMap.get(frame);
+    const a = afterMap.get(frame);
+    if (!b && a) {
+      addedFrames.push(frame);
+      continue;
+    }
+    if (b && !a) {
+      removedFrames.push(frame);
+      continue;
+    }
+    if (!b || !a) continue;
+
+    const beforeDiff: Partial<SlotOrderKeyframe> = {};
+    const afterDiff: Partial<SlotOrderKeyframe> = {};
+    let changed = false;
+
+    if (!approxEqual(b.zOrder, a.zOrder)) {
+      beforeDiff.zOrder = b.zOrder;
+      afterDiff.zOrder = a.zOrder;
+      changed = true;
+    }
+    if (b.ease !== a.ease) {
+      beforeDiff.ease = b.ease;
+      afterDiff.ease = a.ease;
+      changed = true;
+    }
+
+    if (changed) {
+      changedFrames.push({ frame, before: beforeDiff, after: afterDiff });
+    }
+  }
+
+  if (
+    addedFrames.length === 0 &&
+    removedFrames.length === 0 &&
+    changedFrames.length === 0
+  ) {
+    return null;
+  }
+
+  return { slotId, addedFrames, removedFrames, changedFrames };
 }
 
 function diffPhases(
@@ -456,6 +601,19 @@ export function diffAnimations(
     if (diff) meshTracks.push(diff);
   }
 
+  const slotOrderTracks: SlotOrderTrackDiff[] = [];
+  for (const slotId of sortedUnionKeys(
+    before.slotOrderTracks,
+    after.slotOrderTracks,
+  )) {
+    const diff = diffSlotOrderTrack(
+      slotId,
+      before.slotOrderTracks?.[slotId],
+      after.slotOrderTracks?.[slotId],
+    );
+    if (diff) slotOrderTracks.push(diff);
+  }
+
   const phases = diffPhases(before.phases, after.phases);
   const boxes = diffBoxes(before.boxes, after.boxes);
   const events = diffEvents(before.events, after.events);
@@ -465,6 +623,7 @@ export function diffAnimations(
       loop ||
       boneTracks.length > 0 ||
       meshTracks.length > 0 ||
+      slotOrderTracks.length > 0 ||
       phases.added.length > 0 ||
       phases.removed.length > 0 ||
       phases.changed.length > 0 ||
@@ -482,6 +641,7 @@ export function diffAnimations(
     ...(loop ? { loop } : {}),
     boneTracks,
     meshTracks,
+    slotOrderTracks,
     phases,
     boxes,
     events,
@@ -495,6 +655,16 @@ function formatFrameList(frames: number[]): string {
 function formatBoneDelta(change: BoneTrackFrameChange): string {
   const parts: string[] = [];
   for (const field of ["x", "y", "rot", "sx", "sy", "ease"] as const) {
+    if (field in change.before || field in change.after) {
+      parts.push(`${field}: ${String(change.before[field])} -> ${String(change.after[field])}`);
+    }
+  }
+  return `${change.frame}F (${parts.join(", ")})`;
+}
+
+function formatSlotOrderDelta(change: SlotOrderTrackFrameChange): string {
+  const parts: string[] = [];
+  for (const field of ["zOrder", "ease"] as const) {
     if (field in change.before || field in change.after) {
       parts.push(`${field}: ${String(change.before[field])} -> ${String(change.after[field])}`);
     }
@@ -593,6 +763,25 @@ export function formatAnimationDiffSummary(
     }
   }
 
+  if (diff.slotOrderTracks.length > 0) {
+    lines.push("", "## Slot Order Tracks");
+    for (const track of diff.slotOrderTracks) {
+      const details: string[] = [];
+      if (track.addedFrames.length > 0) {
+        details.push(`added [${formatFrameList(track.addedFrames)}]`);
+      }
+      if (track.removedFrames.length > 0) {
+        details.push(`removed [${formatFrameList(track.removedFrames)}]`);
+      }
+      if (track.changedFrames.length > 0) {
+        details.push(
+          `changed [${track.changedFrames.map(formatSlotOrderDelta).join("; ")}]`,
+        );
+      }
+      lines.push(`- \`${track.slotId}\`: ${details.join(" | ")}`);
+    }
+  }
+
   if (
     diff.boxes.added.length > 0 ||
     diff.boxes.removed.length > 0 ||
@@ -633,6 +822,336 @@ export function formatAnimationDiffSummary(
       lines.push(
         `- Changed ${ev.frame}F \`${ev.name}\`: ${JSON.stringify(ev.before.params ?? {})} -> ${JSON.stringify(ev.after.params ?? {})}`,
       );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export const formatDiffMarkdown = formatAnimationDiffSummary;
+
+/**
+ * Compute a structured semantic diff between two CharacterRigSnapshot objects.
+ */
+export function diffCharacterRigs(
+  before: CharacterRigSnapshot,
+  after: CharacterRigSnapshot,
+): RigDiffResult {
+  const facing =
+    before.facing !== after.facing
+      ? { before: before.facing, after: after.facing }
+      : undefined;
+  const fps =
+    before.fps !== after.fps
+      ? { before: before.fps, after: after.fps }
+      : undefined;
+
+  const beforeBones = indexById(before.bones);
+  const afterBones = indexById(after.bones);
+  const bonesAdded: string[] = [];
+  const bonesRemoved: string[] = [];
+  const bonesChanged: BoneRigChange[] = [];
+
+  for (const id of sortedMapKeys(beforeBones, afterBones)) {
+    const b = beforeBones.get(id);
+    const a = afterBones.get(id);
+    if (!b && a) {
+      bonesAdded.push(id);
+      continue;
+    }
+    if (b && !a) {
+      bonesRemoved.push(id);
+      continue;
+    }
+    if (!b || !a) continue;
+
+    const change: BoneRigChange = { id };
+    let changed = false;
+
+    if ((b.parentId ?? null) !== (a.parentId ?? null)) {
+      change.parentId = {
+        before: b.parentId ?? null,
+        after: a.parentId ?? null,
+      };
+      changed = true;
+    }
+    if (b.role !== a.role) {
+      change.role = { before: b.role, after: a.role };
+      changed = true;
+    }
+    if (!approxEqual(b.length, a.length)) {
+      change.length = { before: b.length, after: a.length };
+      changed = true;
+    }
+
+    const beforeBindPose: Partial<TransformTRS> = {};
+    const afterBindPose: Partial<TransformTRS> = {};
+    let bindPoseChanged = false;
+    for (const field of ["x", "y", "rot", "sx", "sy"] as const) {
+      const fallback = field === "sx" || field === "sy" ? 1 : 0;
+      const bv = b.bindPose?.[field] ?? fallback;
+      const av = a.bindPose?.[field] ?? fallback;
+      if (!approxEqual(bv, av)) {
+        beforeBindPose[field] = bv;
+        afterBindPose[field] = av;
+        bindPoseChanged = true;
+      }
+    }
+    if (bindPoseChanged) {
+      change.bindPose = { before: beforeBindPose, after: afterBindPose };
+      changed = true;
+    }
+
+    if (changed) {
+      bonesChanged.push(change);
+    }
+  }
+
+  const partsAdded: string[] = [];
+  const partsRemoved: string[] = [];
+  const partsChanged: PartRigChange[] = [];
+
+  for (const id of sortedUnionKeys(before.parts, after.parts)) {
+    const b = before.parts?.[id];
+    const a = after.parts?.[id];
+    if (!b && a) {
+      partsAdded.push(id);
+      continue;
+    }
+    if (b && !a) {
+      partsRemoved.push(id);
+      continue;
+    }
+    if (!b || !a) continue;
+
+    const beforeDiff: Partial<PartSpec> = {};
+    const afterDiff: Partial<PartSpec> = {};
+    let changed = false;
+
+    for (const field of ["name", "file"] as const) {
+      if ((b[field] ?? undefined) !== (a[field] ?? undefined)) {
+        beforeDiff[field] = b[field];
+        afterDiff[field] = a[field];
+        changed = true;
+      }
+    }
+    for (const field of [
+      "w",
+      "h",
+      "pivotX",
+      "pivotY",
+      "meshCols",
+      "meshRows",
+    ] as const) {
+      if (!approxEqual(b[field], a[field])) {
+        beforeDiff[field] = b[field];
+        afterDiff[field] = a[field];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      partsChanged.push({ id, before: beforeDiff, after: afterDiff });
+    }
+  }
+
+  const beforeSlots = indexById(before.slots);
+  const afterSlots = indexById(after.slots);
+  const slotsAdded: string[] = [];
+  const slotsRemoved: string[] = [];
+  const slotsChanged: SlotRigChange[] = [];
+
+  for (const id of sortedMapKeys(beforeSlots, afterSlots)) {
+    const b = beforeSlots.get(id);
+    const a = afterSlots.get(id);
+    if (!b && a) {
+      slotsAdded.push(id);
+      continue;
+    }
+    if (b && !a) {
+      slotsRemoved.push(id);
+      continue;
+    }
+    if (!b || !a) continue;
+
+    const beforeDiff: Partial<SlotSpec> = {};
+    const afterDiff: Partial<SlotSpec> = {};
+    let changed = false;
+
+    for (const field of ["boneId", "partId"] as const) {
+      if (b[field] !== a[field]) {
+        beforeDiff[field] = b[field];
+        afterDiff[field] = a[field];
+        changed = true;
+      }
+    }
+    if (!approxEqual(b.zOrder, a.zOrder)) {
+      beforeDiff.zOrder = b.zOrder;
+      afterDiff.zOrder = a.zOrder;
+      changed = true;
+    }
+    if (Boolean(b.visible) !== Boolean(a.visible)) {
+      beforeDiff.visible = Boolean(b.visible);
+      afterDiff.visible = Boolean(a.visible);
+      changed = true;
+    }
+
+    if (changed) {
+      slotsChanged.push({ id, before: beforeDiff, after: afterDiff });
+    }
+  }
+
+  const hasChanges = Boolean(
+    facing ||
+      fps ||
+      bonesAdded.length > 0 ||
+      bonesRemoved.length > 0 ||
+      bonesChanged.length > 0 ||
+      partsAdded.length > 0 ||
+      partsRemoved.length > 0 ||
+      partsChanged.length > 0 ||
+      slotsAdded.length > 0 ||
+      slotsRemoved.length > 0 ||
+      slotsChanged.length > 0,
+  );
+
+  return {
+    hasChanges,
+    ...(facing ? { facing } : {}),
+    ...(fps ? { fps } : {}),
+    bones: {
+      added: bonesAdded,
+      removed: bonesRemoved,
+      changed: bonesChanged,
+    },
+    parts: {
+      added: partsAdded,
+      removed: partsRemoved,
+      changed: partsChanged,
+    },
+    slots: {
+      added: slotsAdded,
+      removed: slotsRemoved,
+      changed: slotsChanged,
+    },
+  };
+}
+
+function formatRecordDelta(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  fields: readonly string[],
+): string {
+  const parts: string[] = [];
+  for (const field of fields) {
+    if (field in before || field in after) {
+      parts.push(`${field}: ${String(before[field])} -> ${String(after[field])}`);
+    }
+  }
+  return parts.join(", ");
+}
+
+/**
+ * Format a RigDiffResult as concise Markdown for human or AI review.
+ */
+export function formatRigDiffMarkdown(diff: RigDiffResult): string {
+  const lines: string[] = ["## Character Rig Changes"];
+
+  if (!diff.hasChanges) {
+    lines.push("", "No rig changes detected.");
+    return lines.join("\n");
+  }
+
+  if (diff.facing || diff.fps) {
+    lines.push("");
+    if (diff.facing) {
+      lines.push(
+        `- Facing: ${diff.facing.before ?? "-"} -> ${diff.facing.after ?? "-"}`,
+      );
+    }
+    if (diff.fps) {
+      lines.push(`- FPS: ${diff.fps.before ?? "-"} -> ${diff.fps.after ?? "-"}`);
+    }
+  }
+
+  if (
+    diff.bones.added.length > 0 ||
+    diff.bones.removed.length > 0 ||
+    diff.bones.changed.length > 0
+  ) {
+    lines.push("", "### Bones");
+    for (const id of diff.bones.added) {
+      lines.push(`- Added bone \`${id}\``);
+    }
+    for (const id of diff.bones.removed) {
+      lines.push(`- Removed bone \`${id}\``);
+    }
+    for (const bone of diff.bones.changed) {
+      const details: string[] = [];
+      if (bone.parentId) {
+        details.push(
+          `parentId: ${String(bone.parentId.before)} -> ${String(bone.parentId.after)}`,
+        );
+      }
+      if (bone.role) {
+        details.push(`role: ${bone.role.before} -> ${bone.role.after}`);
+      }
+      if (bone.length) {
+        details.push(`length: ${bone.length.before} -> ${bone.length.after}`);
+      }
+      if (bone.bindPose) {
+        const bp = formatRecordDelta(
+          bone.bindPose.before as Record<string, unknown>,
+          bone.bindPose.after as Record<string, unknown>,
+          ["x", "y", "rot", "sx", "sy"],
+        );
+        if (bp) details.push(`bindPose(${bp})`);
+      }
+      lines.push(`- Changed bone \`${bone.id}\`: ${details.join(" | ")}`);
+    }
+  }
+
+  if (
+    diff.parts.added.length > 0 ||
+    diff.parts.removed.length > 0 ||
+    diff.parts.changed.length > 0
+  ) {
+    lines.push("", "### Parts");
+    for (const id of diff.parts.added) {
+      lines.push(`- Added part \`${id}\``);
+    }
+    for (const id of diff.parts.removed) {
+      lines.push(`- Removed part \`${id}\``);
+    }
+    for (const part of diff.parts.changed) {
+      const details = formatRecordDelta(
+        part.before as Record<string, unknown>,
+        part.after as Record<string, unknown>,
+        ["name", "file", "w", "h", "pivotX", "pivotY", "meshCols", "meshRows"],
+      );
+      lines.push(`- Changed part \`${part.id}\`: ${details}`);
+    }
+  }
+
+  if (
+    diff.slots.added.length > 0 ||
+    diff.slots.removed.length > 0 ||
+    diff.slots.changed.length > 0
+  ) {
+    lines.push("", "### Slots");
+    for (const id of diff.slots.added) {
+      lines.push(`- Added slot \`${id}\``);
+    }
+    for (const id of diff.slots.removed) {
+      lines.push(`- Removed slot \`${id}\``);
+    }
+    for (const slot of diff.slots.changed) {
+      const details = formatRecordDelta(
+        slot.before as Record<string, unknown>,
+        slot.after as Record<string, unknown>,
+        ["boneId", "partId", "zOrder", "visible"],
+      );
+      lines.push(`- Changed slot \`${slot.id}\`: ${details}`);
     }
   }
 

@@ -1,4 +1,5 @@
 import {
+  computeWorldBones,
   createEmptyAnimation,
   normalizeAnimation,
   resampleMeshOffsets,
@@ -12,6 +13,7 @@ import {
   type EaseType,
   type MeshKeyframe,
   type SlotOrderKeyframe,
+  type SyncChangeEvent,
 } from "@motion-editor/shared";
 import { cloneSnapshot, HistoryStack } from "./history";
 import { createDefaultCharacters } from "./presets";
@@ -27,7 +29,9 @@ import {
 } from "./timeline-keys";
 
 export type { SelectedTrackKey, TrackKind } from "./timeline-keys";
-export type ToolMode = "bone" | "mesh" | "box";
+export type ToolMode = "bone" | "pivot" | "ik" | "mesh" | "box";
+export type BoneDragMode = "rotate" | "move";
+export type EditPoseMode = "animate" | "setup";
 export type SyncStatus = "local" | "synced" | "syncing" | "error";
 export type StoreEvent = "full" | "playback" | "viewport" | "sync";
 
@@ -58,6 +62,8 @@ export interface EditorState {
   selectedKey: SelectedTrackKey | null;
   selectedKeys: SelectedTrackKey[];
   toolMode: ToolMode;
+  boneDragMode: BoneDragMode;
+  editPoseMode: EditPoseMode;
   showOnionSkin: boolean;
   showBones: boolean;
   showBoxes: boolean;
@@ -67,6 +73,8 @@ export interface EditorState {
   workerOnline: boolean;
   syncStatus: SyncStatus;
   syncMessage: string;
+  dirtyCharIds: Set<string>;
+  pendingRemoteUpdates: Map<string, SyncChangeEvent>;
 }
 
 interface PersistedState {
@@ -135,6 +143,8 @@ const state: EditorState = {
   selectedKey: null,
   selectedKeys: [],
   toolMode: "bone",
+  boneDragMode: "rotate",
+  editPoseMode: "animate",
   showOnionSkin: true,
   showBones: true,
   showBoxes: true,
@@ -144,6 +154,8 @@ const state: EditorState = {
   workerOnline: false,
   syncStatus: "local",
   syncMessage: "ローカルモード",
+  dirtyCharIds: new Set<string>(),
+  pendingRemoteUpdates: new Map<string, SyncChangeEvent>(),
 };
 
 type Listener = (event: StoreEvent) => void;
@@ -196,12 +208,14 @@ function applyHistorySnapshot(snapshot: HistorySnapshot): void {
 
 export function pushHistory(snapshot?: HistorySnapshot): void {
   history.push(snapshot ?? captureHistorySnapshot());
+  markCharacterDirty(snapshot?.activeCharId ?? state.activeCharId, true);
 }
 
 export function undo(): boolean {
   const prev = history.undo(captureHistorySnapshot());
   if (!prev) return false;
   applyHistorySnapshot(prev);
+  markCharacterDirty(state.activeCharId, false);
   saveToLocalStorage();
   notify("full");
   return true;
@@ -211,6 +225,7 @@ export function redo(): boolean {
   const next = history.redo(captureHistorySnapshot());
   if (!next) return false;
   applyHistorySnapshot(next);
+  markCharacterDirty(state.activeCharId, false);
   saveToLocalStorage();
   notify("full");
   return true;
@@ -319,6 +334,117 @@ export function setSyncState(
   state.syncStatus = syncStatus;
   state.syncMessage = syncMessage;
   notify("sync");
+}
+
+export function markCharacterDirty(charId: string, emit = true): void {
+  if (!charId) return;
+  const changed = !state.dirtyCharIds.has(charId);
+  state.dirtyCharIds.add(charId);
+  if (emit && changed) {
+    notify("sync");
+  }
+}
+
+export function clearCharacterDirty(charId: string, emit = true): void {
+  if (!charId) return;
+  const changed = state.dirtyCharIds.delete(charId);
+  if (emit && changed) {
+    notify("sync");
+  }
+}
+
+export function isCharacterDirty(charId: string = state.activeCharId): boolean {
+  return state.dirtyCharIds.has(charId);
+}
+
+export function hasAnyDirtyCharacters(): boolean {
+  return state.dirtyCharIds.size > 0;
+}
+
+export function setPendingRemoteUpdate(
+  charId: string,
+  event: SyncChangeEvent,
+): void {
+  if (!charId) return;
+  state.pendingRemoteUpdates.set(charId, event);
+  notify("sync");
+}
+
+export function clearPendingRemoteUpdate(charId: string, emit = true): void {
+  if (!charId) return;
+  const changed = state.pendingRemoteUpdates.delete(charId);
+  if (emit && changed) {
+    notify("sync");
+  }
+}
+
+export function getPendingRemoteUpdate(
+  charId: string = state.activeCharId,
+): SyncChangeEvent | null {
+  return state.pendingRemoteUpdates.get(charId) ?? null;
+}
+
+export function getAllPendingRemoteUpdates(): Array<{
+  characterId: string;
+  event: SyncChangeEvent;
+}> {
+  return Array.from(state.pendingRemoteUpdates.entries()).map(
+    ([characterId, event]) => ({ characterId, event }),
+  );
+}
+
+export function applyRemoteCharacter(remoteChar: CharacterSpec): void {
+  const normalizedAnimations: Record<string, AnimationSpec> = {};
+  for (const [animName, anim] of Object.entries(remoteChar.animations ?? {})) {
+    normalizedAnimations[animName] = normalizeAnimation(anim);
+  }
+  const nextChar: CharacterSpec = {
+    ...remoteChar,
+    animations: normalizedAnimations,
+  };
+
+  const idx = state.characters.findIndex((c) => c.id === nextChar.id);
+  if (idx >= 0) {
+    state.characters[idx] = nextChar;
+  } else {
+    state.characters.push(nextChar);
+  }
+
+  state.dirtyCharIds.delete(nextChar.id);
+  state.pendingRemoteUpdates.delete(nextChar.id);
+
+  if (state.activeCharId === nextChar.id) {
+    const animNames = Object.keys(nextChar.animations);
+    if (!nextChar.animations[state.activeAnimName]) {
+      state.activeAnimName = animNames[0] ?? "default";
+    }
+    const activeAnim = nextChar.animations[state.activeAnimName];
+    if (activeAnim) {
+      const maxFrame = Math.max(0, (Number(activeAnim.durationFrames) || 1) - 1);
+      state.frame = Math.max(0, Math.min(maxFrame, state.frame));
+    } else {
+      state.frame = 0;
+    }
+
+    if (
+      state.selectedBoneId &&
+      !nextChar.bones.some((b) => b.id === state.selectedBoneId)
+    ) {
+      state.selectedBoneId = null;
+    }
+    if (
+      state.selectedSlotId &&
+      !nextChar.slots.some((s) => s.id === state.selectedSlotId)
+    ) {
+      state.selectedSlotId = null;
+    }
+    if (
+      state.selectedBoxId &&
+      !(activeAnim?.boxes ?? []).some((b) => b.id === state.selectedBoxId)
+    ) {
+      state.selectedBoxId = null;
+    }
+  }
 }
 
 /**
@@ -444,13 +570,40 @@ export function upsertCharacter(
   state.selectedSlotId = nextChar.slots[0]?.id ?? null;
   state.selectedBoxId = null;
   clearSelectedKeys();
+  if (options?.recordHistory === true) {
+    markCharacterDirty(nextChar.id, false);
+  }
   notify("full");
 }
 
-export function removeCharacter(charId: string): boolean {
+function createFallbackCharacter(): CharacterSpec {
+  return {
+    id: "new_character",
+    name: "新規キャラ",
+    fps: 60,
+    facing: "right",
+    parts: {},
+    bones: [
+      {
+        id: "root",
+        role: "root",
+        parentId: null,
+        length: 0,
+        bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+      },
+    ],
+    slots: [],
+    animations: { idle: createEmptyAnimation() },
+  };
+}
+
+function deleteCharacterInternal(charId: string): boolean {
   const idx = state.characters.findIndex((c) => c.id === charId);
+  state.dirtyCharIds.delete(charId);
+  state.pendingRemoteUpdates.delete(charId);
   if (idx < 0) return false;
 
+  const wasActive = state.activeCharId === charId;
   state.characters.splice(idx, 1);
   const keyPrefix = `${charId}:`;
   for (const key of Array.from(state.partImages.keys())) {
@@ -460,45 +613,42 @@ export function removeCharacter(charId: string): boolean {
   }
 
   if (state.characters.length === 0) {
-    state.characters.push({
-      id: "new_character",
-      name: "新規キャラ",
-      fps: 60,
-      facing: "right",
-      parts: {},
-      bones: [
-        {
-          id: "root",
-          role: "root",
-          parentId: null,
-          length: 0,
-          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
-        },
-      ],
-      slots: [],
-      animations: { idle: createEmptyAnimation() },
-    });
+    state.characters.push(createFallbackCharacter());
   }
 
-  const nextChar =
-    state.characters.find((c) => c.id === state.activeCharId) ??
-    state.characters[0];
-  state.activeCharId = nextChar.id;
-  if (!nextChar.animations || Object.keys(nextChar.animations).length === 0) {
-    nextChar.animations = { idle: createEmptyAnimation() };
-  }
-  const animNames = Object.keys(nextChar.animations);
-  if (!nextChar.animations[state.activeAnimName]) {
-    state.activeAnimName = animNames[0];
+  const activeStillExists = state.characters.some(
+    (c) => c.id === state.activeCharId,
+  );
+  if (wasActive || !activeStillExists) {
+    const nextChar = state.characters[0];
+    state.activeCharId = nextChar.id;
+    if (!nextChar.animations || Object.keys(nextChar.animations).length === 0) {
+      nextChar.animations = { idle: createEmptyAnimation() };
+    }
+    const animNames = Object.keys(nextChar.animations);
+    if (!nextChar.animations[state.activeAnimName]) {
+      state.activeAnimName = animNames[0];
+    }
+
+    state.frame = 0;
+    state.playing = false;
+    state.stopped = true;
+    state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
+    state.selectedSlotId = nextChar.slots[0]?.id ?? null;
+    state.selectedBoxId = null;
+    clearSelectedKeys();
   }
 
-  state.frame = 0;
-  state.playing = false;
-  state.stopped = true;
-  state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
-  state.selectedSlotId = nextChar.slots[0]?.id ?? null;
-  state.selectedBoxId = null;
-  clearSelectedKeys();
+  return true;
+}
+
+export function applyRemoteCharacterDeleted(charId: string): boolean {
+  return deleteCharacterInternal(charId);
+}
+
+export function removeCharacter(charId: string): boolean {
+  const removed = deleteCharacterInternal(charId);
+  if (!removed) return false;
 
   saveToLocalStorage();
   notify("full");
@@ -788,4 +938,104 @@ export function isSlotAiEdited(anim: AnimationSpec | null, slotId: string): bool
     anim.slotOrderTracks?.[slotId]?.some((k) => k._aiEdited === true),
   );
   return meshEdited || orderEdited;
+}
+
+export function resetBoneToBindPose(boneId: string): boolean {
+  const ch = getChar();
+  const anim = getAnim(ch);
+  const bone = ch.bones.find((b) => b.id === boneId);
+  if (!anim || !bone) return false;
+
+  const before = captureHistorySnapshot();
+  const bp = bone.bindPose;
+  upsertBoneKeyAtFrame(anim, bone.id, state.frame, {
+    x: bp?.x ?? 0,
+    y: bp?.y ?? 0,
+    rot: bp?.rot ?? 0,
+    sx: bp?.sx ?? 1,
+    sy: bp?.sy ?? 1,
+  });
+  pushHistory(before);
+  saveToLocalStorage();
+  notify("full");
+  return true;
+}
+
+export function applyCurrentPoseToBindPose(boneId?: string): boolean {
+  const ch = getChar();
+  const anim = getAnim(ch) ?? createEmptyAnimation();
+  const targets =
+    boneId !== undefined ? ch.bones.filter((b) => b.id === boneId) : ch.bones;
+  if (targets.length === 0) return false;
+
+  const before = captureHistorySnapshot();
+  const { world } = computeWorldBones(ch, anim, state.frame);
+  let updated = false;
+  for (const bone of targets) {
+    const wb = world.get(bone.id);
+    if (!wb) continue;
+    bone.bindPose = {
+      x: Number.isFinite(wb.local.x) ? wb.local.x : (bone.bindPose?.x ?? 0),
+      y: Number.isFinite(wb.local.y) ? wb.local.y : (bone.bindPose?.y ?? 0),
+      rot: Number.isFinite(wb.local.rot) ? wb.local.rot : (bone.bindPose?.rot ?? 0),
+      sx: Number.isFinite(wb.local.sx) ? wb.local.sx : (bone.bindPose?.sx ?? 1),
+      sy: Number.isFinite(wb.local.sy) ? wb.local.sy : (bone.bindPose?.sy ?? 1),
+    };
+    updated = true;
+  }
+  if (!updated) return false;
+
+  pushHistory(before);
+  saveToLocalStorage();
+  notify("full");
+  return true;
+}
+
+export function keyAllBonesAtCurrentFrame(): number {
+  const ch = getChar();
+  const anim = getAnim(ch);
+  if (!anim || ch.bones.length === 0) return 0;
+
+  const before = captureHistorySnapshot();
+  const { world } = computeWorldBones(ch, anim, state.frame);
+  let count = 0;
+  for (const bone of ch.bones) {
+    const wb = world.get(bone.id);
+    const local = wb?.local ?? bone.bindPose;
+    upsertBoneKeyAtFrame(anim, bone.id, state.frame, {
+      x: Number.isFinite(local.x) ? local.x : 0,
+      y: Number.isFinite(local.y) ? local.y : 0,
+      rot: Number.isFinite(local.rot) ? local.rot : 0,
+      sx: Number.isFinite(local.sx) ? local.sx : 1,
+      sy: Number.isFinite(local.sy) ? local.sy : 1,
+    });
+    count++;
+  }
+  if (count > 0) {
+    pushHistory(before);
+    saveToLocalStorage();
+    notify("full");
+  }
+  return count;
+}
+
+export function replacePartImage(
+  charId: string,
+  partId: string,
+  img: HTMLImageElement,
+  fileName?: string,
+): boolean {
+  const ch = state.characters.find((c) => c.id === charId);
+  if (!ch) return false;
+  const part = ch.parts[partId];
+  if (!part) return false;
+
+  setPartImage(charId, partId, img);
+  if (fileName) {
+    part.file = fileName;
+  }
+  markCharacterDirty(charId, false);
+  saveToLocalStorage();
+  notify("full");
+  return true;
 }

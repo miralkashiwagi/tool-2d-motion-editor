@@ -9,12 +9,14 @@ import {
   createZipArchive,
   DEFAULT_TRANSFORM,
   diffAnimations,
+  diffCharacterRigs,
   EASINGS,
   evalBoxesAtFrame,
   evalEventsAtFrame,
   extractZipArchive,
   findEntryByPath,
   formatAnimationDiffSummary,
+  formatRigDiffMarkdown,
   getSortedSlotsAtFrame,
   guessMimeType,
   lerp,
@@ -27,6 +29,7 @@ import {
   upsertMeshVertexOffset,
   type AnimationSpec,
   type BoneKeyframe,
+  type CharacterRigSnapshot,
   type CharacterSpec,
 } from "../index";
 
@@ -901,5 +904,247 @@ describe("normalizeAnimation", () => {
     };
 
     expect(normalizeAnimation(full)).toEqual(full);
+  });
+});
+
+describe("slotOrderTracks diff & diffCharacterRigs", () => {
+  it("detects slotOrderTracks added, removed, and changed frames while ignoring _aiEdited", () => {
+    const before: AnimationSpec = {
+      ...createEmptyAnimation(30, false),
+      slotOrderTracks: {
+        slot_wing: [
+          { frame: 0, zOrder: 10, ease: "stepped", _aiEdited: true },
+          { frame: 10, zOrder: 30, ease: "linear" },
+          { frame: 20, zOrder: 10 },
+        ],
+      },
+    };
+    const identicalClone: AnimationSpec = structuredClone(before);
+    identicalClone.slotOrderTracks.slot_wing[0]._aiEdited = false;
+
+    const noDiff = diffAnimations(before, identicalClone);
+    expect(noDiff.hasChanges).toBe(false);
+    expect(noDiff.slotOrderTracks).toEqual([]);
+
+    const after: AnimationSpec = {
+      ...createEmptyAnimation(30, false),
+      slotOrderTracks: {
+        slot_wing: [
+          { frame: 0, zOrder: 10, ease: "stepped" },
+          { frame: 10, zOrder: 45, ease: "stepped" },
+          { frame: 15, zOrder: 25 },
+        ],
+        slot_cape: [{ frame: 5, zOrder: 5 }],
+      },
+    };
+
+    const diff = diffAnimations(before, after);
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.slotOrderTracks).toEqual([
+      {
+        slotId: "slot_cape",
+        addedFrames: [5],
+        removedFrames: [],
+        changedFrames: [],
+      },
+      {
+        slotId: "slot_wing",
+        addedFrames: [15],
+        removedFrames: [20],
+        changedFrames: [
+          {
+            frame: 10,
+            before: { zOrder: 30, ease: "linear" },
+            after: { zOrder: 45, ease: "stepped" },
+          },
+        ],
+      },
+    ]);
+
+    const summary = formatAnimationDiffSummary(diff, {
+      characterId: "enemy_dragon",
+      animationName: "flap",
+    });
+    expect(summary).toContain("## Slot Order Tracks");
+    expect(summary).toContain("`slot_cape`: added [5F]");
+    expect(summary).toContain(
+      "`slot_wing`: added [15F] | removed [20F] | changed [10F (zOrder: 30 -> 45, ease: linear -> stepped)]",
+    );
+  });
+
+  it("diffs character rigs (bones, parts, slots, facing, fps) and formats Markdown", () => {
+    const baseRig: CharacterRigSnapshot = {
+      facing: "right",
+      fps: 60,
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+        {
+          id: "wing",
+          role: "wing",
+          parentId: "root",
+          length: 70,
+          bindPose: { x: 10, y: 20, rot: -15, sx: 1, sy: 1 },
+        },
+        {
+          id: "old_tail",
+          role: "tail",
+          parentId: "root",
+          length: 40,
+          bindPose: { x: -10, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+      ],
+      parts: {
+        body: {
+          id: "body",
+          name: "Body",
+          file: "parts/body.svg",
+          w: 120,
+          h: 90,
+          pivotX: 0.5,
+          pivotY: 0.5,
+          meshCols: 4,
+          meshRows: 4,
+        },
+        old_tail_part: {
+          id: "old_tail_part",
+          name: "Old Tail",
+          w: 40,
+          h: 20,
+          pivotX: 0.5,
+          pivotY: 0.5,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      slots: [
+        { id: "slot_body", boneId: "root", partId: "body", zOrder: 10, visible: true },
+        { id: "slot_tail", boneId: "old_tail", partId: "old_tail_part", zOrder: 5, visible: true },
+      ],
+    };
+
+    const sameDiff = diffCharacterRigs(baseRig, structuredClone(baseRig));
+    expect(sameDiff.hasChanges).toBe(false);
+    expect(formatRigDiffMarkdown(sameDiff)).toContain("No rig changes detected.");
+
+    const updatedRig: CharacterRigSnapshot = {
+      facing: "left",
+      fps: 30,
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+        {
+          id: "wing",
+          role: "wing_primary",
+          parentId: "root",
+          length: 85,
+          bindPose: { x: 14, y: 20, rot: -25, sx: 1, sy: 1 },
+        },
+        {
+          id: "horn",
+          role: "head",
+          parentId: "root",
+          length: 25,
+          bindPose: { x: 5, y: 40, rot: 10, sx: 1, sy: 1 },
+        },
+      ],
+      parts: {
+        body: {
+          id: "body",
+          name: "Body Updated",
+          file: "parts/body_v2.svg",
+          w: 128,
+          h: 90,
+          pivotX: 0.4,
+          pivotY: 0.5,
+          meshCols: 6,
+          meshRows: 4,
+        },
+        horn_part: {
+          id: "horn_part",
+          name: "Horn",
+          w: 24,
+          h: 32,
+          pivotX: 0.5,
+          pivotY: 0.9,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      slots: [
+        { id: "slot_body", boneId: "wing", partId: "body", zOrder: 25, visible: false },
+        { id: "slot_horn", boneId: "horn", partId: "horn_part", zOrder: 30, visible: true },
+      ],
+    };
+
+    const rigDiff = diffCharacterRigs(baseRig, updatedRig);
+    expect(rigDiff.hasChanges).toBe(true);
+    expect(rigDiff.facing).toEqual({ before: "right", after: "left" });
+    expect(rigDiff.fps).toEqual({ before: 60, after: 30 });
+    expect(rigDiff.bones.added).toEqual(["horn"]);
+    expect(rigDiff.bones.removed).toEqual(["old_tail"]);
+    expect(rigDiff.bones.changed).toEqual([
+      {
+        id: "wing",
+        role: { before: "wing", after: "wing_primary" },
+        length: { before: 70, after: 85 },
+        bindPose: {
+          before: { x: 10, rot: -15 },
+          after: { x: 14, rot: -25 },
+        },
+      },
+    ]);
+    expect(rigDiff.parts.added).toEqual(["horn_part"]);
+    expect(rigDiff.parts.removed).toEqual(["old_tail_part"]);
+    expect(rigDiff.parts.changed).toEqual([
+      {
+        id: "body",
+        before: {
+          name: "Body",
+          file: "parts/body.svg",
+          w: 120,
+          pivotX: 0.5,
+          meshCols: 4,
+        },
+        after: {
+          name: "Body Updated",
+          file: "parts/body_v2.svg",
+          w: 128,
+          pivotX: 0.4,
+          meshCols: 6,
+        },
+      },
+    ]);
+    expect(rigDiff.slots.added).toEqual(["slot_horn"]);
+    expect(rigDiff.slots.removed).toEqual(["slot_tail"]);
+    expect(rigDiff.slots.changed).toEqual([
+      {
+        id: "slot_body",
+        before: { boneId: "root", zOrder: 10, visible: true },
+        after: { boneId: "wing", zOrder: 25, visible: false },
+      },
+    ]);
+
+    const md = formatRigDiffMarkdown(rigDiff);
+    expect(md).toContain("## Character Rig Changes");
+    expect(md).toContain("Facing: right -> left");
+    expect(md).toContain("FPS: 60 -> 30");
+    expect(md).toContain("Added bone `horn`");
+    expect(md).toContain("Removed bone `old_tail`");
+    expect(md).toContain("Changed bone `wing`");
+    expect(md).toContain("Added part `horn_part`");
+    expect(md).toContain("Changed part `body`");
+    expect(md).toContain("Added slot `slot_horn`");
+    expect(md).toContain("Changed slot `slot_body`");
   });
 });

@@ -1,6 +1,11 @@
-import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
+import type {
+  AnimationSpec,
+  CharacterSpec,
+  SyncChangeEvent,
+} from "@motion-editor/shared";
 import { authorizeRequest } from "./auth";
 import { handleMcpRequest } from "./mcp";
+import { notifySyncHub } from "./syncHub";
 import {
   createSnapshot,
   deleteAnimation,
@@ -22,12 +27,13 @@ import {
 import { importCharacterZipBuffer } from "./zip";
 
 export type { Env } from "./storage";
+export { SyncHub } from "./syncHub";
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, x-asset-key, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Content-Type, Authorization, x-asset-key, x-client-id, Mcp-Session-Id, Mcp-Protocol-Version",
 };
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -85,9 +91,41 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
   }
 
   if (pathname === "/mcp" || pathname.startsWith("/api/")) {
-    const authError = await authorizeRequest(request, env, CORS_HEADERS);
+    const authError = await authorizeRequest(request, env, CORS_HEADERS, {
+      allowQueryToken: pathname === "/api/ws",
+    });
     if (authError) return authError;
   }
+
+  if (method === "GET" && pathname === "/api/ws") {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return jsonResponse({ error: "Expected Upgrade: websocket" }, 426);
+    }
+    if (!env.SYNC_HUB) {
+      return jsonResponse(
+        { error: "SyncHub Durable Object is not configured." },
+        503,
+      );
+    }
+    const stub = env.SYNC_HUB.get(env.SYNC_HUB.idFromName("global"));
+    return stub.fetch(
+      new Request("https://sync-hub/connect", {
+        method: "GET",
+        headers: request.headers,
+      }),
+    );
+  }
+
+  const clientId = request.headers.get("x-client-id")?.trim() || undefined;
+  const notifyHuman = (
+    event: Omit<SyncChangeEvent, "updatedAt" | "source" | "clientId">,
+  ) =>
+    notifySyncHub(env, {
+      ...event,
+      updatedAt: new Date().toISOString(),
+      source: "human",
+      clientId,
+    });
 
   if (pathname === "/mcp") {
     if (method === "POST") {
@@ -136,6 +174,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     }
 
     const result = await importCharacterZipBuffer(env, buffer, { projectId });
+    await notifyHuman({
+      type: "character.updated",
+      characterId: result.character.id,
+    });
     return jsonResponse(result, 201);
   }
 
@@ -147,6 +189,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     if (method === "POST") {
       const body = await parseJsonBody<CharacterSpec>(request);
       const character = await upsertCharacter(env, body);
+      await notifyHuman({
+        type: "character.updated",
+        characterId: character.id,
+      });
       return jsonResponse({ character }, 201);
     }
   }
@@ -206,6 +252,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     }
 
     const stored = await putAsset(env, key, body, assetContentType);
+    await notifyHuman({
+      type: "asset.updated",
+      assetKey: stored.key,
+    });
     return jsonResponse(stored, 201);
   }
 
@@ -236,6 +286,11 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     if (!restored) {
       return jsonResponse({ error: `Revision not found: ${revId}` }, 404);
     }
+    await notifyHuman({
+      type: "animation.updated",
+      characterId: restored.characterId,
+      animationName: restored.animationName,
+    });
     return jsonResponse(restored);
   }
 
@@ -297,6 +352,11 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
       const animation =
         "animation" in body && body.animation ? body.animation : (body as AnimationSpec);
       const saved = await putAnimation(env, charId, animName, animation);
+      await notifyHuman({
+        type: "animation.updated",
+        characterId: charId,
+        animationName: animName,
+      });
       return jsonResponse(saved);
     }
     if (method === "DELETE") {
@@ -307,6 +367,11 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
           404,
         );
       }
+      await notifyHuman({
+        type: "animation.deleted",
+        characterId: charId,
+        animationName: animName,
+      });
       return jsonResponse({
         characterId: charId,
         animationName: animName,
@@ -328,6 +393,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
     if (method === "PUT") {
       const body = await parseJsonBody<CharacterSpec>(request);
       const character = await upsertCharacter(env, { ...body, id: charId });
+      await notifyHuman({
+        type: "character.updated",
+        characterId: charId,
+      });
       return jsonResponse({ character });
     }
     if (method === "DELETE") {
@@ -335,6 +404,10 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
       if (!result.deleted) {
         return jsonResponse({ error: `Character not found: ${charId}` }, 404);
       }
+      await notifyHuman({
+        type: "character.deleted",
+        characterId: charId,
+      });
       return jsonResponse({
         characterId: charId,
         ...result,

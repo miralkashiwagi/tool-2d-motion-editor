@@ -6,10 +6,19 @@ import {
   evalEventsAtFrame,
   type AnimationSpec,
   type CharacterSpec,
+  type RigDiffResult,
+  type SyncChangeEvent,
+  type SyncServerMessage,
 } from "@motion-editor/shared";
 import { describe, expect, it } from "vitest";
-import worker, { type Env } from "../index";
-import { getAsset, MAX_D1_ASSET_BYTES, putAsset } from "../storage";
+import worker, { SyncHub, type Env } from "../index";
+import {
+  getAsset,
+  loadRevisionAnimation,
+  loadRevisionSnapshot,
+  MAX_D1_ASSET_BYTES,
+  putAsset,
+} from "../storage";
 
 interface MockProjectRow {
   id: string;
@@ -1680,5 +1689,463 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     ]);
     expect(mcpAttack.structuredContent.boxes).toEqual([]);
     expect(mcpAttack.structuredContent.events).toEqual([]);
+  });
+
+  it("authenticates /api/ws with query token fallback and checks Upgrade header", async () => {
+    const env: Env = {
+      ...createTestEnv(),
+      API_AUTH_TOKEN: "ws-secret-token",
+    };
+
+    // Without token -> 401
+    const unauthRes = await callWorker(env, "/api/ws");
+    expect(unauthRes.status).toBe(401);
+
+    // Other /api/* routes must NOT accept ?token= query parameter
+    const otherApiQueryRes = await callWorker(
+      env,
+      "/api/characters?token=ws-secret-token",
+    );
+    expect(otherApiQueryRes.status).toBe(401);
+
+    // With wrong query token -> 401
+    const badQueryRes = await callWorker(env, "/api/ws?token=wrong-token");
+    expect(badQueryRes.status).toBe(401);
+
+    // With valid query token but without Upgrade: websocket -> 426
+    const noUpgradeRes = await callWorker(
+      env,
+      "/api/ws?token=ws-secret-token",
+    );
+    expect(noUpgradeRes.status).toBe(426);
+
+    // With valid query token and Upgrade: websocket, but no SYNC_HUB binding -> 503
+    const noBindingRes = await callWorker(
+      env,
+      "/api/ws?token=ws-secret-token",
+      { headers: { Upgrade: "websocket" } },
+    );
+    expect(noBindingRes.status).toBe(503);
+
+    // With SYNC_HUB binding, /api/ws?token=... forwards to SyncHub /connect
+    const connectCalls: Array<{ url: string; upgrade: string | null }> = [];
+    const mockStub = {
+      fetch: async (req: Request) => {
+        connectCalls.push({
+          url: req.url,
+          upgrade: req.headers.get("Upgrade"),
+        });
+        return new Response("connected-stub", { status: 200 });
+      },
+    } as unknown as DurableObjectStub;
+    const envWithHub: Env = {
+      ...env,
+      SYNC_HUB: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => mockStub,
+      } as unknown as DurableObjectNamespace,
+    };
+
+    const wsRes = await callWorker(
+      envWithHub,
+      "/api/ws?token=ws-secret-token",
+      { headers: { Upgrade: "websocket" } },
+    );
+    expect(wsRes.status).toBe(200);
+    expect(connectCalls).toEqual([
+      { url: "https://sync-hub/connect", upgrade: "websocket" },
+    ]);
+  });
+
+  it("broadcasts SyncChangeEvent to SyncHub on REST and MCP write operations", async () => {
+    const events: SyncChangeEvent[] = [];
+    const mockStub = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === "/broadcast" && req.method === "POST") {
+          events.push((await req.json()) as SyncChangeEvent);
+          return new Response(JSON.stringify({ ok: true, delivered: 1 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    } as unknown as DurableObjectStub;
+
+    const env: Env = {
+      ...createTestEnv(),
+      SYNC_HUB: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => mockStub,
+      } as unknown as DurableObjectNamespace,
+    };
+
+    const dragon = createSampleDragon();
+    const putCharRes = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "x-client-id": "tab-human-1",
+      },
+      body: JSON.stringify(dragon),
+    });
+    expect(putCharRes.status).toBe(200);
+
+    const putAnimRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/flap",
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "x-client-id": "tab-human-1",
+        },
+        body: JSON.stringify(createEmptyAnimation(30, true)),
+      },
+    );
+    expect(putAnimRes.status).toBe(200);
+
+    const assetRes = await callWorker(env, "/api/assets", {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/png",
+        "x-asset-key": "assets/test-icon.png",
+        "x-client-id": "tab-human-2",
+      },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(assetRes.status).toBe(201);
+
+    const mcpPoseRes = await callWorker(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "upsert_bone_keyframes",
+          arguments: {
+            characterId: "enemy_dragon",
+            animationName: "flap",
+            keyframes: [{ boneId: "wing", frame: 5, rot: 25 }],
+          },
+        },
+      }),
+    });
+    expect(mcpPoseRes.status).toBe(200);
+    const mcpPoseJson = (await mcpPoseRes.json()) as {
+      result: { isError?: boolean };
+    };
+    expect(mcpPoseJson.result.isError).not.toBe(true);
+
+    const delAnimRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/flap",
+      {
+        method: "DELETE",
+        headers: { "x-client-id": "tab-human-1" },
+      },
+    );
+    expect(delAnimRes.status).toBe(200);
+
+    const delCharRes = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "DELETE",
+      headers: { "x-client-id": "tab-human-1" },
+    });
+    expect(delCharRes.status).toBe(200);
+
+    expect(events).toHaveLength(6);
+    expect(events[0]).toMatchObject({
+      type: "character.updated",
+      characterId: "enemy_dragon",
+      source: "human",
+      clientId: "tab-human-1",
+    });
+    expect(events[1]).toMatchObject({
+      type: "animation.updated",
+      characterId: "enemy_dragon",
+      animationName: "flap",
+      source: "human",
+      clientId: "tab-human-1",
+    });
+    expect(events[2]).toMatchObject({
+      type: "asset.updated",
+      assetKey: "assets/test-icon.png",
+      source: "human",
+      clientId: "tab-human-2",
+    });
+    expect(events[3]).toMatchObject({
+      type: "animation.updated",
+      characterId: "enemy_dragon",
+      animationName: "flap",
+      source: "ai",
+    });
+    expect(events[3]?.clientId).toBeUndefined();
+    expect(events[4]).toMatchObject({
+      type: "animation.deleted",
+      characterId: "enemy_dragon",
+      animationName: "flap",
+      source: "human",
+      clientId: "tab-human-1",
+    });
+    expect(events[5]).toMatchObject({
+      type: "character.deleted",
+      characterId: "enemy_dragon",
+      source: "human",
+      clientId: "tab-human-1",
+    });
+  });
+
+  it("SyncHub broadcasts change events to connected sockets and replies pong to ping", async () => {
+    const sentMessages1: string[] = [];
+    const sentMessages2: string[] = [];
+    const mockWs1 = {
+      send: (msg: string) => {
+        sentMessages1.push(msg);
+      },
+      close: () => {},
+    } as unknown as WebSocket;
+    const mockWs2 = {
+      send: (msg: string) => {
+        sentMessages2.push(msg);
+      },
+      close: () => {},
+    } as unknown as WebSocket;
+    const brokenWs = {
+      send: () => {
+        throw new Error("socket closed");
+      },
+      close: () => {},
+    } as unknown as WebSocket;
+
+    const mockState = {
+      acceptWebSocket: () => {},
+      getWebSockets: () => [mockWs1, brokenWs, mockWs2],
+    } as unknown as DurableObjectState;
+
+    const hub = new SyncHub(mockState, createTestEnv());
+
+    const changeEvent: SyncChangeEvent = {
+      type: "animation.updated",
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      source: "ai",
+    };
+
+    const broadcastRes = await hub.fetch(
+      new Request("https://sync-hub/broadcast", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(changeEvent),
+      }),
+    );
+    expect(broadcastRes.status).toBe(200);
+    expect(await broadcastRes.json()).toEqual({ ok: true, delivered: 2 });
+
+    expect(sentMessages1).toHaveLength(1);
+    expect(sentMessages2).toHaveLength(1);
+    const parsed1 = JSON.parse(sentMessages1[0]!) as SyncServerMessage;
+    expect(parsed1).toEqual({ kind: "change", event: changeEvent });
+
+    hub.webSocketMessage(mockWs1, "ping");
+    hub.webSocketMessage(mockWs2, JSON.stringify({ kind: "ping" }));
+
+    expect(sentMessages1).toHaveLength(2);
+    const pong1 = JSON.parse(sentMessages1[1]!) as SyncServerMessage;
+    expect(pong1.kind).toBe("pong");
+    if (pong1.kind === "pong") {
+      expect(typeof pong1.timestamp).toBe("string");
+    }
+
+    expect(sentMessages2).toHaveLength(2);
+    const pong2 = JSON.parse(sentMessages2[1]!) as SyncServerMessage;
+    expect(pong2.kind).toBe("pong");
+  });
+
+  it("snapshots character rig alongside animation, reports rigDiff via get_motion_diff, and stays backward-compatible with legacy snapshots", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+
+    const createRes = await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+    expect(createRes.status).toBe(201);
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+      expect(json.result.isError).not.toBe(true);
+      return json.result;
+    };
+
+    // 1. Create baseline AI snapshot (captures animation + rig envelope)
+    const snapRes = await callMcp("create_snapshot", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      source: "ai",
+      note: "Baseline rig & idle",
+    });
+    const baseRevId = snapRes.structuredContent.revisionId as string;
+    const snapKey = snapRes.structuredContent.r2SnapshotKey as string;
+
+    const loadedSnap = await loadRevisionSnapshot(env, baseRevId);
+    expect(loadedSnap).not.toBeNull();
+    expect(loadedSnap?.rig?.bones).toHaveLength(2);
+    expect(loadedSnap?.rig?.parts.wing_front.pivotX).toBe(0.2);
+
+    // 2. Edit rig fields (bindPose, length, pivotX/pivotY, slot zOrder) without changing idle animation
+    const editedRig: CharacterSpec = {
+      ...dragon,
+      bones: [
+        dragon.bones[0]!,
+        {
+          ...dragon.bones[1]!,
+          length: 90,
+          bindPose: { x: 14, y: 20, rot: -25, sx: 1, sy: 1 },
+        },
+      ],
+      parts: {
+        ...dragon.parts,
+        wing_front: {
+          ...dragon.parts.wing_front,
+          pivotX: 0.35,
+          pivotY: 0.6,
+        },
+      },
+      slots: [
+        dragon.slots[0]!,
+        {
+          ...dragon.slots[1]!,
+          zOrder: 35,
+        },
+      ],
+      animations: {},
+    };
+    const putCharRes = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(editedRig),
+    });
+    expect(putCharRes.status).toBe(200);
+
+    const diffRes = await callMcp("get_motion_diff", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      baseRevisionId: baseRevId,
+    });
+    expect(diffRes.structuredContent.hasChanges).toBe(true);
+    const rigDiff = diffRes.structuredContent.rigDiff as RigDiffResult;
+    expect(rigDiff.hasChanges).toBe(true);
+    expect(rigDiff.bones.changed).toEqual([
+      {
+        id: "wing",
+        length: { before: 70, after: 90 },
+        bindPose: {
+          before: { x: 10, rot: -15 },
+          after: { x: 14, rot: -25 },
+        },
+      },
+    ]);
+    expect(rigDiff.parts.changed).toEqual([
+      {
+        id: "wing_front",
+        before: { pivotX: 0.2, pivotY: 0.5 },
+        after: { pivotX: 0.35, pivotY: 0.6 },
+      },
+    ]);
+    expect(rigDiff.slots.changed).toEqual([
+      {
+        id: "slot_wing",
+        before: { zOrder: 20 },
+        after: { zOrder: 35 },
+      },
+    ]);
+    expect(diffRes.content[0].text).toContain("## Character Rig Changes");
+    expect(diffRes.content[0].text).toContain("Changed bone `wing`");
+    expect(diffRes.content[0].text).toContain("Changed part `wing_front`");
+    expect(diffRes.content[0].text).not.toContain("No changes detected.");
+
+    // Verify restoring an envelope snapshot still restores animation properly
+    const modifiedIdle: AnimationSpec = {
+      ...createEmptyAnimation(55, false),
+      boneTracks: { wing: [{ frame: 0, x: 0, y: 0, rot: 45, sx: 1, sy: 1 }] },
+    };
+    await callWorker(env, "/api/characters/enemy_dragon/animations/idle", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(modifiedIdle),
+    });
+    const restoreEnvelopeRes = await callWorker(
+      env,
+      `/api/revisions/${baseRevId}/restore`,
+      { method: "POST" },
+    );
+    expect(restoreEnvelopeRes.status).toBe(200);
+    const restoredEnvelopeJson = (await restoreEnvelopeRes.json()) as {
+      animation: AnimationSpec;
+    };
+    expect(restoredEnvelopeJson.animation.durationFrames).toBe(40);
+    expect(restoredEnvelopeJson.animation.loop).toBe(true);
+
+    // 3. Overwrite snapshot JSON with legacy raw AnimationSpec (no envelope) and verify backward compatibility
+    const legacyAnim: AnimationSpec = {
+      ...createEmptyAnimation(40, true),
+      slotOrderTracks: {
+        slot_wing: [{ frame: 0, zOrder: 10 }],
+      },
+    };
+    await putAsset(env, snapKey, JSON.stringify(legacyAnim), "application/json");
+
+    const legacyLoadedAnim = await loadRevisionAnimation(env, baseRevId);
+    expect(legacyLoadedAnim?.durationFrames).toBe(40);
+    const legacySnap = await loadRevisionSnapshot(env, baseRevId);
+    expect(legacySnap?.rig).toBeUndefined();
+
+    // Update current animation's slotOrderTracks so diff detects animation change against legacy snapshot
+    await callWorker(env, "/api/characters/enemy_dragon/animations/idle", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...legacyAnim,
+        slotOrderTracks: {
+          slot_wing: [
+            { frame: 0, zOrder: 10 },
+            { frame: 10, zOrder: 30 },
+          ],
+        },
+      }),
+    });
+
+    const legacyDiffRes = await callMcp("get_motion_diff", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      baseRevisionId: baseRevId,
+    });
+    expect(legacyDiffRes.structuredContent.hasChanges).toBe(true);
+    expect(legacyDiffRes.structuredContent.rigDiff).toBeUndefined();
+    expect(legacyDiffRes.content[0].text).toContain("## Slot Order Tracks");
+    expect(legacyDiffRes.content[0].text).toContain("`slot_wing`: added [10F]");
   });
 });

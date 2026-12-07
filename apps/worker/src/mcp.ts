@@ -4,12 +4,15 @@ import {
   createEmptyAnimation,
   DEFAULT_TRANSFORM,
   diffAnimations,
+  diffCharacterRigs,
   formatAnimationDiffSummary,
+  formatRigDiffMarkdown,
   upsertMeshKeyframeOffsets,
   type AnimationSpec,
   type BoneKeyframe,
   type BoneSpec,
   type BoxKeyframe,
+  type CharacterRigSnapshot,
   type CharacterSpec,
   type CollisionBoxTrack,
   type EaseType,
@@ -31,6 +34,7 @@ import {
   upsertCharacter,
   type Env,
 } from "./storage";
+import { notifySyncHub } from "./syncHub";
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -658,6 +662,12 @@ async function handleUpsertCharacter(
   };
 
   const saved = await upsertCharacter(env, spec);
+  await notifySyncHub(env, {
+    type: "character.updated",
+    characterId: saved.id,
+    updatedAt: new Date().toISOString(),
+    source: "ai",
+  });
   const animationNames = Object.keys(saved.animations ?? {});
   const partCount = Object.keys(saved.parts ?? {}).length;
 
@@ -890,6 +900,13 @@ async function handleUpsertBoneKeyframes(
 
   const nextAnim: AnimationSpec = { ...anim, boneTracks };
   await putAnimation(env, characterId, animationName, nextAnim);
+  await notifySyncHub(env, {
+    type: "animation.updated",
+    characterId,
+    animationName,
+    updatedAt: new Date().toISOString(),
+    source: "ai",
+  });
 
   const warningText =
     warnings.length > 0
@@ -964,6 +981,13 @@ async function handleUpsertMeshKeyframes(
 
   const nextAnim: AnimationSpec = { ...anim, meshTracks };
   await putAnimation(env, characterId, animationName, nextAnim);
+  await notifySyncHub(env, {
+    type: "animation.updated",
+    characterId,
+    animationName,
+    updatedAt: new Date().toISOString(),
+    source: "ai",
+  });
 
   const warningText =
     warnings.length > 0
@@ -1113,6 +1137,13 @@ async function handleSetAttackWindow(
     events,
   };
   await putAnimation(env, characterId, animationName, nextAnim);
+  await notifySyncHub(env, {
+    type: "animation.updated",
+    characterId,
+    animationName,
+    updatedAt: new Date().toISOString(),
+    source: "ai",
+  });
 
   const warningText =
     warnings.length > 0
@@ -1195,6 +1226,7 @@ async function handleGetMotionDiff(
   }
 
   let targetAnim: AnimationSpec;
+  let targetRig: CharacterRigSnapshot | undefined;
   let targetMeta: Record<string, unknown>;
   let targetLabel: string;
 
@@ -1212,6 +1244,7 @@ async function handleGetMotionDiff(
       );
     }
     targetAnim = loadedTarget.animation;
+    targetRig = loadedTarget.rig;
     targetMeta = {
       kind: "revision",
       id: loadedTarget.record.id,
@@ -1270,7 +1303,26 @@ async function handleGetMotionDiff(
   };
   const baseLabel = `${loadedBase.record.source}:${loadedBase.record.id}`;
 
+  if (!targetRevisionId && loadedBase.rig) {
+    const currentChar = await getCharacter(env, characterId);
+    if (currentChar) {
+      targetRig = {
+        bones: currentChar.bones,
+        slots: currentChar.slots,
+        parts: currentChar.parts,
+        facing: currentChar.facing,
+        fps: currentChar.fps,
+      };
+    }
+  }
+
   const diff = diffAnimations(loadedBase.animation, targetAnim);
+  const rigDiff =
+    loadedBase.rig && targetRig
+      ? diffCharacterRigs(loadedBase.rig, targetRig)
+      : undefined;
+  const hasChanges = diff.hasChanges || Boolean(rigDiff?.hasChanges);
+
   const humanNotes = allRevisions
     .filter((r) => r.source === "human" && Boolean(r.note))
     .slice(0, 5)
@@ -1287,6 +1339,13 @@ async function handleGetMotionDiff(
     targetLabel,
   });
 
+  if (rigDiff?.hasChanges) {
+    if (!diff.hasChanges) {
+      summary = summary.replace(/\n\nNo changes detected\.$/, "");
+    }
+    summary = `${summary}\n\n${formatRigDiffMarkdown(rigDiff)}`;
+  }
+
   if (humanNotes.length > 0) {
     const notesBlock = humanNotes
       .map((n) => `- [${n.createdAt}] (${n.id}): ${n.note}`)
@@ -1299,7 +1358,9 @@ async function handleGetMotionDiff(
     animationName,
     base: baseMeta,
     target: targetMeta,
+    hasChanges,
     diff,
+    ...(rigDiff ? { rigDiff } : {}),
     summary,
     humanNotes,
   });

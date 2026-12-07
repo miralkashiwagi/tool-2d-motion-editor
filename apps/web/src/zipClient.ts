@@ -9,8 +9,11 @@ import {
 } from "@motion-editor/shared";
 import { fetchAssetObjectUrl, uploadCharacterZip } from "./api";
 import {
+  clearCharacterDirty,
   getPartImage,
   getState,
+  isCharacterDirty,
+  markCharacterDirty,
   notify,
   saveToLocalStorage,
   setPartImage,
@@ -181,7 +184,12 @@ export async function importCharacterZip(file: File): Promise<ZipImportOutcome> 
 
   await Promise.all(imageTasks);
 
+  const prevActiveId = getState().activeCharId;
+  const wasPrevDirty = isCharacterDirty(prevActiveId);
   upsertCharacter(ch, preferredAnimName, { recordHistory: true });
+  if (prevActiveId !== ch.id && !wasPrevDirty) {
+    clearCharacterDirty(prevActiveId, false);
+  }
   saveToLocalStorage();
 
   let syncedToWorker = false;
@@ -199,14 +207,18 @@ export async function importCharacterZip(file: File): Promise<ZipImportOutcome> 
       if (remoteRes.data.warnings?.length) {
         warnings.push(...remoteRes.data.warnings);
       }
+      clearCharacterDirty(ch.id);
       saveToLocalStorage();
       setSyncState(true, "synced", "Worker 同期済み");
     } else {
+      markCharacterDirty(ch.id);
       warnings.push(
         `Worker ZIP同期失敗（ローカル読込は完了）: ${remoteRes.error ?? "unknown error"}`,
       );
       setSyncState(true, "error", "Worker 同期失敗（ローカル保持）");
     }
+  } else {
+    markCharacterDirty(ch.id);
   }
 
   return {

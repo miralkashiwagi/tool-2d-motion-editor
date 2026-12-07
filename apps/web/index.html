@@ -39,7 +39,7 @@
             ローカルモード
           </span>
           <button id="connectionSettingsBtn">接続設定</button>
-          <button id="importZipBtn" class="primary">ZIP 一括インポート</button>
+          <button id="importZipBtn">ZIP 一括インポート</button>
           <input type="file" id="zipFileInput" accept=".zip,application/zip" hidden />
           <button id="exportJsonBtn">JSON＋要約 出力</button>
           <button id="importJsonBtn">JSON インポート</button>
@@ -47,6 +47,14 @@
           <button id="snapshotBtn" title="現在の調整内容を保存してAI比較用スナップショットを作成">AI用スナップショット</button>
         </div>
       </header>
+
+      <div id="remoteConflictBanner" class="remote-conflict-banner" hidden>
+        <span id="remoteConflictText"></span>
+        <div class="header-group">
+          <button id="applyRemoteConflictBtn" class="primary">最新を取り込む</button>
+          <button id="dismissRemoteConflictBtn">無視</button>
+        </div>
+      </div>
 
       <div class="main-grid">
         <!-- 左ペイン: ボーン階層 & スロット/パーツ -->
@@ -84,7 +92,14 @@
         <main class="viewport-wrap">
           <div class="viewport-toolbar">
             <div class="header-group">
-              <button id="toolSelectBtn" class="active">ボーン操作</button>
+              <div class="segmented-group" role="group" aria-label="編集モード">
+                <button id="editModeAnimateBtn" class="active" title="現在フレームのアニメーションキーを編集">アニメ</button>
+                <button id="editModeSetupBtn" title="初期ポーズ (BindPose) を直接編集">BindPose</button>
+              </div>
+              <button id="toolSelectBtn" class="active">ボーン回転</button>
+              <button id="toolBoneMoveBtn" title="ボーン位置を移動 (Shift+ドラッグでも可)">ボーン移動</button>
+              <button id="toolIkBtn" title="2関節IKドラッグ (Alt+ドラッグでも可)">2-Bone IK</button>
+              <button id="toolPivotBtn" title="パーツ画像の回転軸(pivot)をドラッグ調整">ピボット</button>
               <button id="toolMeshBtn">メッシュ頂点</button>
               <button id="toolBoxBtn">判定ボックス</button>
               <button id="undoBtn" title="元に戻す (Ctrl+Z)" disabled>元に戻す</button>

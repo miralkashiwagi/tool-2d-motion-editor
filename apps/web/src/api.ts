@@ -3,6 +3,15 @@ import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
 const STORAGE_API_BASE_KEY = "motion_editor_api_base";
 const STORAGE_AUTH_TOKEN_KEY = "motion_editor_auth_token";
 
+const CLIENT_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+export function getClientId(): string {
+  return CLIENT_ID;
+}
+
 export interface ConnectionConfig {
   apiBaseUrl: string;
   authToken: string;
@@ -106,6 +115,17 @@ export function hasAuthToken(): boolean {
   return getConnectionConfig().authToken.length > 0;
 }
 
+export function getSyncWebSocketUrl(): string {
+  const { apiBaseUrl, authToken } = getConnectionConfig();
+  const base = apiBaseUrl || window.location.origin;
+  const url = new URL("/api/ws", base);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (authToken) {
+    url.searchParams.set("token", authToken);
+  }
+  return url.toString();
+}
+
 function resolveApiUrl(path: string): string {
   const { apiBaseUrl } = getConnectionConfig();
   if (!apiBaseUrl) return path;
@@ -123,6 +143,7 @@ async function safeFetch(
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers = new Headers(init?.headers);
+    headers.set("x-client-id", CLIENT_ID);
     const { authToken } = getConnectionConfig();
     if (!options?.skipAuth && authToken && !headers.has("Authorization")) {
       headers.set("Authorization", `Bearer ${authToken}`);
@@ -455,6 +476,19 @@ export async function uploadPartAsset(
 
 export function getAssetUrl(r2Key: string): string {
   return `/api/assets/${encodeURIComponent(r2Key)}`;
+}
+
+export function invalidateAssetUrlCache(r2Key?: string): void {
+  if (!r2Key) {
+    assetUrlCache.clear();
+    return;
+  }
+  const suffix = `\0${r2Key}`;
+  for (const key of Array.from(assetUrlCache.keys())) {
+    if (key.endsWith(suffix)) {
+      assetUrlCache.delete(key);
+    }
+  }
 }
 
 export async function fetchAssetObjectUrl(r2Key: string): Promise<string | null> {

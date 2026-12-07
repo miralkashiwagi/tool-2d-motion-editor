@@ -2,6 +2,7 @@ import {
   guessMimeType,
   normalizeAnimation,
   type AnimationSpec,
+  type CharacterRigSnapshot,
   type CharacterSpec,
 } from "@motion-editor/shared";
 
@@ -15,6 +16,7 @@ export interface Env {
   ALLOW_UNAUTHENTICATED?: string;
   MAX_REVISIONS_PER_ANIMATION?: string;
   ASSETS?: Fetcher;
+  SYNC_HUB?: DurableObjectNamespace;
 }
 
 export class StorageError extends Error {
@@ -516,6 +518,55 @@ export async function putAnimation(
   );
 }
 
+function buildRigSnapshot(raw: {
+  bones?: CharacterSpec["bones"];
+  slots?: CharacterSpec["slots"];
+  parts?: CharacterSpec["parts"];
+  facing?: CharacterSpec["facing"];
+  fps?: CharacterSpec["fps"];
+}): CharacterRigSnapshot {
+  return {
+    bones: Array.isArray(raw.bones) ? raw.bones : [],
+    slots: Array.isArray(raw.slots) ? raw.slots : [],
+    parts: raw.parts && typeof raw.parts === "object" ? raw.parts : {},
+    facing: raw.facing || "right",
+    fps: raw.fps || 60,
+  };
+}
+
+function parseRevisionSnapshot(raw: unknown): {
+  animation: AnimationSpec;
+  rig?: CharacterRigSnapshot;
+} {
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && "animation" in raw) {
+    const envelope = raw as {
+      animation?: Partial<AnimationSpec>;
+      rig?: Partial<CharacterRigSnapshot>;
+    };
+    const animation = normalizeAnimation(envelope.animation);
+    const rig =
+      envelope.rig && typeof envelope.rig === "object"
+        ? {
+            bones: Array.isArray(envelope.rig.bones) ? envelope.rig.bones : [],
+            slots: Array.isArray(envelope.rig.slots) ? envelope.rig.slots : [],
+            parts:
+              envelope.rig.parts && typeof envelope.rig.parts === "object"
+                ? envelope.rig.parts
+                : {},
+            ...(envelope.rig.facing ? { facing: envelope.rig.facing } : {}),
+            ...(typeof envelope.rig.fps === "number"
+              ? { fps: envelope.rig.fps }
+              : {}),
+          }
+        : undefined;
+    return { animation, ...(rig ? { rig } : {}) };
+  }
+
+  return {
+    animation: normalizeAnimation(raw as Partial<AnimationSpec>),
+  };
+}
+
 export async function createSnapshot(
   env: Env,
   characterId: string,
@@ -524,10 +575,10 @@ export async function createSnapshot(
   note?: string,
 ): Promise<SnapshotResult> {
   const charRow = await env.DB.prepare(
-    "SELECT project_id FROM characters WHERE id = ?",
+    "SELECT id, project_id, name, archetype_hint, rig_json, updated_at FROM characters WHERE id = ?",
   )
     .bind(characterId)
-    .first<Pick<CharacterRow, "project_id">>();
+    .first<CharacterRow>();
 
   if (!charRow) {
     throw new StorageError(404, `Character not found: ${characterId}`);
@@ -541,6 +592,9 @@ export async function createSnapshot(
     );
   }
 
+  const parsedRig = JSON.parse(charRow.rig_json) as Partial<CharacterSpec>;
+  const rig = buildRigSnapshot(parsedRig);
+
   const revisionId = crypto.randomUUID();
   const createdAt = nextSnapshotTimestamp();
   const r2SnapshotKey = revisionSnapshotKey(
@@ -553,7 +607,7 @@ export async function createSnapshot(
   await putD1Object(
     env,
     r2SnapshotKey,
-    JSON.stringify(animation),
+    JSON.stringify({ animation, rig }),
     "application/json",
   );
 
@@ -595,7 +649,11 @@ export async function createSnapshot(
 export async function getRevision(
   env: Env,
   revisionId: string,
-): Promise<{ record: RevisionRecord; animation: AnimationSpec } | null> {
+): Promise<{
+  record: RevisionRecord;
+  animation: AnimationSpec;
+  rig?: CharacterRigSnapshot;
+} | null> {
   const row = await env.DB.prepare(
     `SELECT id, character_id, animation_name, source, note, r2_snapshot_key, created_at
      FROM revisions
@@ -614,10 +672,8 @@ export async function getRevision(
     );
   }
 
-  const animation = normalizeAnimation(
-    JSON.parse(
-      new TextDecoder("utf-8").decode(obj.body),
-    ) as Partial<AnimationSpec>,
+  const { animation, rig } = parseRevisionSnapshot(
+    JSON.parse(new TextDecoder("utf-8").decode(obj.body)),
   );
   const record: RevisionRecord = {
     id: row.id,
@@ -629,7 +685,26 @@ export async function getRevision(
     createdAt: row.created_at,
   };
 
-  return { record, animation };
+  return { record, animation, ...(rig ? { rig } : {}) };
+}
+
+export async function loadRevisionSnapshot(
+  env: Env,
+  revisionId: string,
+): Promise<{
+  record: RevisionRecord;
+  animation: AnimationSpec;
+  rig?: CharacterRigSnapshot;
+} | null> {
+  return getRevision(env, revisionId);
+}
+
+export async function loadRevisionAnimation(
+  env: Env,
+  revisionId: string,
+): Promise<AnimationSpec | null> {
+  const rev = await getRevision(env, revisionId);
+  return rev ? rev.animation : null;
 }
 
 export async function listRevisions(
@@ -683,10 +758,8 @@ export async function restoreRevision(
     );
   }
 
-  const animation = normalizeAnimation(
-    JSON.parse(
-      new TextDecoder("utf-8").decode(obj.body),
-    ) as Partial<AnimationSpec>,
+  const { animation } = parseRevisionSnapshot(
+    JSON.parse(new TextDecoder("utf-8").decode(obj.body)),
   );
   await putAnimation(env, row.character_id, row.animation_name, animation);
 

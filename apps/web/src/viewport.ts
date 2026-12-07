@@ -1,5 +1,6 @@
 import {
   computeWorldBones,
+  createEmptyAnimation,
   evalBoxesAtFrame,
   getSortedSlotsAtFrame,
   sampleMeshTrack,
@@ -7,11 +8,19 @@ import {
   type AnimationSpec,
   type BoneSpec,
   type CharacterSpec,
+  type EaseType,
   type MeshVertexOffset,
   type PartSpec,
   type SlotSpec,
+  type TransformTRS,
   type WorldBoneTransform,
 } from "@motion-editor/shared";
+import {
+  computePivotFromScreenDrag,
+  normalizeDeg,
+  solveTwoBoneIK,
+  worldDeltaToParentLocalDelta,
+} from "./bone-ik";
 import {
   computeBoxDragResult,
   getBoxScreenRect,
@@ -79,6 +88,57 @@ type DragState =
       jx: number;
       jy: number;
       dir: 1 | -1;
+      downSx: number;
+      downSy: number;
+      overlappingBoneIds: string[];
+      wasAlreadySelected: boolean;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
+    }
+  | {
+      type: "boneMove";
+      bone: BoneSpec;
+      startSx: number;
+      startSy: number;
+      startLocalX: number;
+      startLocalY: number;
+      parentWorld: { rot: number; sx: number; sy: number } | null;
+      dir: 1 | -1;
+      downSx: number;
+      downSy: number;
+      overlappingBoneIds: string[];
+      wasAlreadySelected: boolean;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
+    }
+  | {
+      type: "ik";
+      bone: BoneSpec;
+      parentBone: BoneSpec;
+      upperLen: number;
+      lowerLen: number;
+      offsetDeg: number;
+      bendSign: 1 | -1;
+      grabOffsetWorld: Point2D;
+      dir: 1 | -1;
+      downSx: number;
+      downSy: number;
+      overlappingBoneIds: string[];
+      wasAlreadySelected: boolean;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
+    }
+  | {
+      type: "pivot";
+      partId: string;
+      startSx: number;
+      startSy: number;
+      startPivotX: number;
+      startPivotY: number;
+      partW: number;
+      partH: number;
+      boneWorld: { rot: number; sx: number; sy: number };
+      dir: 1 | -1;
       beforeSnapshot: HistorySnapshot;
       mutated: boolean;
     }
@@ -105,6 +165,62 @@ let canvasEl: HTMLCanvasElement | null = null;
 let ctx2d: CanvasRenderingContext2D | null = null;
 let hudBadgeEl: HTMLElement | null = null;
 let dragState: DragState | null = null;
+
+const SETUP_EMPTY_ANIM: AnimationSpec = createEmptyAnimation(36, false);
+
+function getEffectiveEvalTarget(anim: AnimationSpec | null): {
+  evalAnim: AnimationSpec;
+  evalFrame: number;
+  isSetup: boolean;
+} {
+  const state = getState();
+  const isSetup = state.editPoseMode === "setup";
+  if (isSetup || !anim) {
+    return { evalAnim: SETUP_EMPTY_ANIM, evalFrame: 0, isSetup };
+  }
+  return { evalAnim: anim, evalFrame: state.frame, isSetup: false };
+}
+
+function getBoneTipWorld(
+  wb: WorldBoneTransform,
+  length: number,
+): Point2D {
+  const rad = (wb.rot * Math.PI) / 180;
+  const scaledLen = length * (wb.sy || 1);
+  return {
+    x: wb.x - scaledLen * Math.sin(rad),
+    y: wb.y + scaledLen * Math.cos(rad),
+  };
+}
+
+function applyBoneTransform(
+  anim: AnimationSpec | null,
+  bone: BoneSpec,
+  frame: number,
+  patch: Partial<TransformTRS>,
+  baseLocal: TransformTRS,
+  ease?: EaseType,
+): void {
+  if (getState().editPoseMode === "setup") {
+    bone.bindPose = {
+      x: patch.x ?? bone.bindPose?.x ?? 0,
+      y: patch.y ?? bone.bindPose?.y ?? 0,
+      rot: patch.rot ?? bone.bindPose?.rot ?? 0,
+      sx: patch.sx ?? bone.bindPose?.sx ?? 1,
+      sy: patch.sy ?? bone.bindPose?.sy ?? 1,
+    };
+    return;
+  }
+  if (!anim) return;
+  upsertBoneKeyAtFrame(anim, bone.id, frame, {
+    x: patch.x ?? baseLocal.x ?? 0,
+    y: patch.y ?? baseLocal.y ?? 0,
+    rot: patch.rot ?? baseLocal.rot ?? 0,
+    sx: patch.sx ?? baseLocal.sx ?? 1,
+    sy: patch.sy ?? baseLocal.sy ?? 1,
+    ease: ease ?? "cubic-out",
+  });
+}
 
 function getOrigin(rect: DOMRect): Point2D {
   const state = getState();
@@ -424,6 +540,27 @@ function renderCharacterPose(
         c2d.stroke();
       }
 
+      if (b.length > 0 && (state.toolMode === "ik" || isSelected)) {
+        const tipW = getBoneTipWorld(wb, b.length);
+        const pTip = toScreen(tipW.x, tipW.y);
+        c2d.save();
+        c2d.beginPath();
+        c2d.moveTo(p1.x, p1.y);
+        c2d.lineTo(pTip.x, pTip.y);
+        c2d.strokeStyle = isSelected
+          ? "rgba(251, 191, 36, 0.8)"
+          : "rgba(56, 189, 248, 0.55)";
+        c2d.lineWidth = isSelected ? 1.8 : 1.2;
+        c2d.setLineDash([4, 3]);
+        c2d.stroke();
+        c2d.restore();
+
+        c2d.beginPath();
+        c2d.arc(pTip.x, pTip.y, isSelected ? 3.5 : 2.6, 0, Math.PI * 2);
+        c2d.fillStyle = isSelected ? "#fbbf24" : "rgba(56, 189, 248, 0.85)";
+        c2d.fill();
+      }
+
       if (aiEdited) {
         c2d.beginPath();
         c2d.arc(p1.x, p1.y, isSelected ? 9 : 7, 0, Math.PI * 2);
@@ -436,6 +573,59 @@ function renderCharacterPose(
       c2d.arc(p1.x, p1.y, isSelected ? 5.5 : 3.8, 0, Math.PI * 2);
       c2d.fillStyle = isSelected ? "#fbbf24" : aiEdited ? "#c084fc" : "#38bdf8";
       c2d.fill();
+    }
+  }
+
+  if (state.toolMode === "pivot") {
+    const selectedSlot = ch.slots.find((s) => s.id === state.selectedSlotId);
+    const part = selectedSlot ? ch.parts[selectedSlot.partId] : undefined;
+    const wb = selectedSlot ? world.get(selectedSlot.boneId) : undefined;
+    if (selectedSlot && part && wb) {
+      const pos = toScreen(wb.x, wb.y);
+      const w = part.w || 60;
+      const h = part.h || 80;
+      const px = (part.pivotX ?? 0.5) * w;
+      const py = (part.pivotY ?? 0.5) * h;
+
+      c2d.save();
+      c2d.translate(pos.x, pos.y);
+      c2d.rotate((-wb.rot * dir * Math.PI) / 180);
+      c2d.scale(wb.sx * dir, wb.sy);
+      c2d.strokeStyle = "rgba(251, 191, 36, 0.9)";
+      c2d.lineWidth = 1.6 / state.zoom;
+      c2d.setLineDash([5 / state.zoom, 3 / state.zoom]);
+      c2d.strokeRect(-px, -py, w, h);
+      c2d.restore();
+
+      const arm = 14 / state.zoom;
+      const ringR = 9 / state.zoom;
+      c2d.save();
+      c2d.translate(pos.x, pos.y);
+      c2d.strokeStyle = "#0b0f17";
+      c2d.lineWidth = 3.5 / state.zoom;
+      c2d.beginPath();
+      c2d.arc(0, 0, ringR, 0, Math.PI * 2);
+      c2d.moveTo(-arm, 0);
+      c2d.lineTo(arm, 0);
+      c2d.moveTo(0, -arm);
+      c2d.lineTo(0, arm);
+      c2d.stroke();
+
+      c2d.strokeStyle = "#fbbf24";
+      c2d.lineWidth = 1.8 / state.zoom;
+      c2d.beginPath();
+      c2d.arc(0, 0, ringR, 0, Math.PI * 2);
+      c2d.moveTo(-arm, 0);
+      c2d.lineTo(arm, 0);
+      c2d.moveTo(0, -arm);
+      c2d.lineTo(0, arm);
+      c2d.stroke();
+
+      c2d.beginPath();
+      c2d.arc(0, 0, 3 / state.zoom, 0, Math.PI * 2);
+      c2d.fillStyle = "#fbbf24";
+      c2d.fill();
+      c2d.restore();
     }
   }
 
@@ -528,7 +718,8 @@ export function renderViewport(): void {
 
   if (hudBadgeEl) {
     const facingLabel = ch.facing === "left" ? "L" : "R";
-    hudBadgeEl.textContent = `${Math.round(state.zoom * 100)}% | ${facingLabel}`;
+    const setupLabel = state.editPoseMode === "setup" ? " | SETUP" : "";
+    hudBadgeEl.textContent = `${Math.round(state.zoom * 100)}% | ${facingLabel}${setupLabel}`;
   }
 
   ctx2d.save();
@@ -562,12 +753,13 @@ export function renderViewport(): void {
   ctx2d.lineTo(rect.width, origin.y);
   ctx2d.stroke();
 
-  if (anim) {
+  const { evalAnim, evalFrame, isSetup } = getEffectiveEvalTarget(anim);
+  if (anim || isSetup) {
     ctx2d.save();
     ctx2d.translate(origin.x, origin.y);
     ctx2d.scale(state.zoom, state.zoom);
 
-    if (state.showOnionSkin) {
+    if (state.showOnionSkin && !isSetup && anim) {
       if (state.frame - 3 >= 0) {
         renderCharacterPose(ctx2d, ch, anim, state.frame - 3, 0.17, false);
       }
@@ -576,7 +768,7 @@ export function renderViewport(): void {
       }
     }
 
-    renderCharacterPose(ctx2d, ch, anim, state.frame, 1.0, true);
+    renderCharacterPose(ctx2d, ch, evalAnim, evalFrame, 1.0, true);
     ctx2d.restore();
   }
 
@@ -622,10 +814,6 @@ function findHitMeshVertex(
     }
   }
   return best;
-}
-
-function normalizeDeg(deg: number): number {
-  return ((deg + 540) % 360) - 180;
 }
 
 interface HitBoxResult {
@@ -736,11 +924,12 @@ export function initViewport(
     const state = getState();
     const ch = getChar();
     const anim = getAnim(ch);
-    if (!anim) return;
+    const { evalAnim, evalFrame, isSetup } = getEffectiveEvalTarget(anim);
+    if (!anim && !isSetup) return;
 
     setPausedAtFrame(state.frame);
 
-    if (state.toolMode === "mesh") {
+    if (state.toolMode === "mesh" && !isSetup && anim) {
       const slot =
         ch.slots.find((s) => s.id === state.selectedSlotId) ?? ch.slots[0];
       if (slot && slot.visible !== false) {
@@ -765,7 +954,7 @@ export function initViewport(
 
     const origin = getOrigin(rect);
 
-    if (state.toolMode === "box" && state.showBoxes) {
+    if (state.toolMode === "box" && state.showBoxes && !isSetup && anim) {
       const hitBox = findHitBox(
         ch,
         anim,
@@ -795,54 +984,253 @@ export function initViewport(
       }
     }
 
-    const { world, dir } = computeWorldBones(ch, anim, state.frame);
+    const { world, dir } = computeWorldBones(ch, evalAnim, evalFrame);
 
-    if (state.toolMode === "bone") {
-      const selectedBone = ch.bones.find((b) => b.id === state.selectedBoneId);
-      const selectedWb = selectedBone ? world.get(selectedBone.id) : undefined;
-      if (selectedBone && selectedWb) {
-        const jx = origin.x + selectedWb.x * dir * state.zoom;
-        const jy = origin.y - selectedWb.y * state.zoom;
-        if (Math.hypot(sx - jx, sy - jy) < 48) {
-          dragState = {
-            type: "bone",
-            bone: selectedBone,
-            jx,
-            jy,
-            dir,
-            beforeSnapshot: captureHistorySnapshot(),
-            mutated: false,
-          };
-          canvas.setPointerCapture(e.pointerId);
-          return;
+    if (state.toolMode === "pivot") {
+      const isPointInSlot = (slot: SlotSpec): boolean => {
+        if (slot.visible === false) return false;
+        const info = getSlotTransformInfo(ch, evalAnim, evalFrame, slot);
+        if (!info) return false;
+        const lp = info.screenToLocal(sx, sy);
+        const pad = 6;
+        return (
+          lp.x >= -info.px - pad &&
+          lp.x <= info.w - info.px + pad &&
+          lp.y >= -info.py - pad &&
+          lp.y <= info.h - info.py + pad
+        );
+      };
+
+      const selectedSlot = ch.slots.find((s) => s.id === state.selectedSlotId);
+      let targetSlot: SlotSpec | undefined =
+        selectedSlot && isPointInSlot(selectedSlot) ? selectedSlot : undefined;
+
+      if (!targetSlot) {
+        const sortedSlots = getSortedSlotsAtFrame(ch, evalAnim, evalFrame);
+        for (let i = sortedSlots.length - 1; i >= 0; i--) {
+          if (isPointInSlot(sortedSlots[i])) {
+            targetSlot = sortedSlots[i];
+            break;
+          }
         }
       }
 
-      let closestBone: { bone: BoneSpec; jx: number; jy: number; dist: number } | null =
-        null;
-      for (const bone of ch.bones) {
-        const wb = world.get(bone.id);
-        if (!wb) continue;
-        const jx = origin.x + wb.x * dir * state.zoom;
-        const jy = origin.y - wb.y * state.zoom;
-        const dist = Math.hypot(sx - jx, sy - jy);
-        if (dist < 22 && (!closestBone || dist < closestBone.dist)) {
-          closestBone = { bone, jx, jy, dist };
-        }
+      if (!targetSlot) {
+        targetSlot = selectedSlot ?? ch.slots[0];
       }
-      if (closestBone) {
-        state.selectedBoneId = closestBone.bone.id;
+
+      const part = targetSlot ? ch.parts[targetSlot.partId] : undefined;
+      const wb = targetSlot ? world.get(targetSlot.boneId) : undefined;
+      if (targetSlot && part && wb) {
+        const selectionChanged = state.selectedSlotId !== targetSlot.id;
+        state.selectedSlotId = targetSlot.id;
         dragState = {
-          type: "bone",
-          bone: closestBone.bone,
-          jx: closestBone.jx,
-          jy: closestBone.jy,
+          type: "pivot",
+          partId: part.id,
+          startSx: sx,
+          startSy: sy,
+          startPivotX: part.pivotX ?? 0.5,
+          startPivotY: part.pivotY ?? 0.5,
+          partW: part.w || 60,
+          partH: part.h || 80,
+          boneWorld: { rot: wb.rot, sx: wb.sx, sy: wb.sy },
           dir,
           beforeSnapshot: captureHistorySnapshot(),
           mutated: false,
         };
         canvas.setPointerCapture(e.pointerId);
-        notify("full");
+        if (selectionChanged) {
+          notify("full");
+        }
+        return;
+      }
+    }
+
+    const isIkMode =
+      state.toolMode === "ik" || (state.toolMode === "bone" && e.altKey);
+    const isBoneMoveMode =
+      state.toolMode === "bone" &&
+      !e.altKey &&
+      (state.boneDragMode === "move" || e.shiftKey);
+
+    if (state.toolMode === "bone" || state.toolMode === "ik") {
+      interface BoneCandidate {
+        bone: BoneSpec;
+        wb: WorldBoneTransform;
+        jx: number;
+        jy: number;
+        dist: number;
+        jointDist: number;
+        tipDist: number;
+      }
+
+      const candidates: BoneCandidate[] = [];
+      for (const bone of ch.bones) {
+        const wb = world.get(bone.id);
+        if (!wb) continue;
+        const jx = origin.x + wb.x * dir * state.zoom;
+        const jy = origin.y - wb.y * state.zoom;
+        const jointDist = Math.hypot(sx - jx, sy - jy);
+        let tipDist = jointDist;
+        if (isIkMode && bone.length > 0) {
+          const tipW = getBoneTipWorld(wb, bone.length);
+          const tipSx = origin.x + tipW.x * dir * state.zoom;
+          const tipSy = origin.y - tipW.y * state.zoom;
+          tipDist = Math.hypot(sx - tipSx, sy - tipSy);
+        }
+        const dist = isIkMode ? Math.min(jointDist, tipDist) : jointDist;
+        if (dist < 22) {
+          candidates.push({ bone, wb, jx, jy, dist, jointDist, tipDist });
+        }
+      }
+      candidates.sort((a, b) => a.dist - b.dist);
+
+      let chosen: BoneCandidate | null = null;
+      let overlappingBoneIds: string[] = [];
+      let wasAlreadySelected = false;
+
+      if (candidates.length > 0) {
+        overlappingBoneIds = candidates.map((c) => c.bone.id);
+        const selIdx = candidates.findIndex(
+          (c) => c.bone.id === state.selectedBoneId,
+        );
+        wasAlreadySelected = selIdx >= 0;
+        chosen = wasAlreadySelected ? candidates[selIdx] : candidates[0];
+        if (!wasAlreadySelected) {
+          state.selectedBoneId = chosen.bone.id;
+        }
+      } else {
+        const selectedBone = ch.bones.find((b) => b.id === state.selectedBoneId);
+        const selectedWb = selectedBone ? world.get(selectedBone.id) : undefined;
+        if (selectedBone && selectedWb) {
+          const jx = origin.x + selectedWb.x * dir * state.zoom;
+          const jy = origin.y - selectedWb.y * state.zoom;
+          const jointDist = Math.hypot(sx - jx, sy - jy);
+          let tipDist = jointDist;
+          if (isIkMode && selectedBone.length > 0) {
+            const tipW = getBoneTipWorld(selectedWb, selectedBone.length);
+            const tipSx = origin.x + tipW.x * dir * state.zoom;
+            const tipSy = origin.y - tipW.y * state.zoom;
+            tipDist = Math.hypot(sx - tipSx, sy - tipSy);
+          }
+          if (Math.min(jointDist, tipDist) < 48) {
+            chosen = {
+              bone: selectedBone,
+              wb: selectedWb,
+              jx,
+              jy,
+              dist: Math.min(jointDist, tipDist),
+              jointDist,
+              tipDist,
+            };
+            wasAlreadySelected = true;
+          }
+        }
+      }
+
+      if (chosen) {
+        const parentBone = chosen.bone.parentId
+          ? ch.bones.find((b) => b.id === chosen.bone.parentId)
+          : undefined;
+        const parentWb = parentBone ? world.get(parentBone.id) : undefined;
+
+        if (isIkMode && parentBone && parentWb && parentBone.length > 0) {
+          const dxUpper = chosen.wb.x - parentWb.x;
+          const dyUpper = chosen.wb.y - parentWb.y;
+          const upperDist = Math.hypot(dxUpper, dyUpper);
+          const upperLen = upperDist > 1e-2 ? upperDist : parentBone.length;
+          const lowerLen =
+            chosen.bone.length > 0
+              ? chosen.bone.length * Math.abs(chosen.wb.sy || 1)
+              : 0;
+          const offsetDeg =
+            upperDist > 1e-2
+              ? normalizeDeg(
+                  (Math.atan2(dyUpper, dxUpper) * 180) / Math.PI -
+                    90 -
+                    parentWb.rot,
+                )
+              : 0;
+
+          const pointerWx = ((sx - origin.x) / state.zoom) * dir;
+          const pointerWy = -(sy - origin.y) / state.zoom;
+          const tipAtDown =
+            lowerLen > 1e-2
+              ? getBoneTipWorld(chosen.wb, chosen.bone.length)
+              : { x: chosen.wb.x, y: chosen.wb.y };
+          const grabOffsetWorld =
+            lowerLen > 1e-2 &&
+            chosen.jointDist < chosen.tipDist &&
+            chosen.tipDist > 22
+              ? { x: tipAtDown.x - pointerWx, y: tipAtDown.y - pointerWy }
+              : { x: 0, y: 0 };
+
+          const effectiveChildRot = normalizeDeg(
+            chosen.wb.rot - (parentWb.rot + offsetDeg),
+          );
+          const bendSign: 1 | -1 =
+            Math.abs(effectiveChildRot) > 1e-3
+              ? effectiveChildRot >= 0
+                ? 1
+                : -1
+              : 1;
+
+          dragState = {
+            type: "ik",
+            bone: chosen.bone,
+            parentBone,
+            upperLen,
+            lowerLen,
+            offsetDeg,
+            bendSign,
+            grabOffsetWorld,
+            dir,
+            downSx: sx,
+            downSy: sy,
+            overlappingBoneIds,
+            wasAlreadySelected,
+            beforeSnapshot: captureHistorySnapshot(),
+            mutated: false,
+          };
+        } else if (isBoneMoveMode) {
+          dragState = {
+            type: "boneMove",
+            bone: chosen.bone,
+            startSx: sx,
+            startSy: sy,
+            startLocalX: chosen.wb.local.x ?? chosen.bone.bindPose.x ?? 0,
+            startLocalY: chosen.wb.local.y ?? chosen.bone.bindPose.y ?? 0,
+            parentWorld: parentWb
+              ? { rot: parentWb.rot, sx: parentWb.sx, sy: parentWb.sy }
+              : null,
+            dir,
+            downSx: sx,
+            downSy: sy,
+            overlappingBoneIds,
+            wasAlreadySelected,
+            beforeSnapshot: captureHistorySnapshot(),
+            mutated: false,
+          };
+        } else {
+          dragState = {
+            type: "bone",
+            bone: chosen.bone,
+            jx: chosen.jx,
+            jy: chosen.jy,
+            dir,
+            downSx: sx,
+            downSy: sy,
+            overlappingBoneIds,
+            wasAlreadySelected,
+            beforeSnapshot: captureHistorySnapshot(),
+            mutated: false,
+          };
+        }
+
+        canvas.setPointerCapture(e.pointerId);
+        if (!wasAlreadySelected) {
+          notify("full");
+        }
         return;
       }
     }
@@ -867,7 +1255,7 @@ export function initViewport(
     const anim = getAnim(ch);
 
     if (!activeDrag) {
-      if (state.toolMode === "box" && state.showBoxes && anim) {
+      if (state.toolMode === "box" && state.showBoxes && state.editPoseMode !== "setup" && anim) {
         const origin = getOrigin(rect);
         const hitBox = findHitBox(
           ch,
@@ -880,14 +1268,18 @@ export function initViewport(
           sy,
         );
         canvas.style.cursor = getCursorForBoxHandle(hitBox ? hitBox.handle : null);
+      } else if (state.toolMode === "pivot" && state.selectedSlotId) {
+        canvas.style.cursor = "move";
       } else {
         canvas.style.cursor = "";
       }
       return;
     }
 
+    const { evalAnim, evalFrame, isSetup } = getEffectiveEvalTarget(anim);
+
     if (activeDrag.type === "mesh") {
-      if (!anim) return;
+      if (!anim || isSetup) return;
       const slot = ch.slots.find((s) => s.id === activeDrag.slotId);
       if (!slot) return;
       const info = getSlotTransformInfo(ch, anim, state.frame, slot);
@@ -912,31 +1304,161 @@ export function initViewport(
       activeDrag.mutated = true;
       notify("full");
     } else if (activeDrag.type === "bone") {
-      if (!anim) return;
+      if (!anim && !isSetup) return;
+      if (Math.hypot(sx - activeDrag.downSx, sy - activeDrag.downSy) < 1e-3 && !activeDrag.mutated) {
+        return;
+      }
       const angleDeg =
         (Math.atan2(-(sy - activeDrag.jy), (sx - activeDrag.jx) * activeDrag.dir) *
           180) /
           Math.PI -
         90;
-      const { world } = computeWorldBones(ch, anim, state.frame);
+      const { world } = computeWorldBones(ch, evalAnim, evalFrame);
       const wb = world.get(activeDrag.bone.id);
       const parentRot =
         activeDrag.bone.parentId && world.get(activeDrag.bone.parentId)
           ? world.get(activeDrag.bone.parentId)!.rot
           : 0;
+      const baseLocal = wb?.local ?? {
+        ...activeDrag.bone.bindPose,
+        frame: evalFrame,
+      };
 
-      upsertBoneKeyAtFrame(anim, activeDrag.bone.id, state.frame, {
-        x: wb?.local.x ?? activeDrag.bone.bindPose.x ?? 0,
-        y: wb?.local.y ?? activeDrag.bone.bindPose.y ?? 0,
-        rot: Math.round(normalizeDeg(angleDeg - parentRot)),
-        sx: wb?.local.sx ?? activeDrag.bone.bindPose.sx ?? 1,
-        sy: wb?.local.sy ?? activeDrag.bone.bindPose.sy ?? 1,
-        ease: wb?.local.ease ?? "cubic-out",
-      });
+      applyBoneTransform(
+        anim,
+        activeDrag.bone,
+        state.frame,
+        { rot: Math.round(normalizeDeg(angleDeg - parentRot)) },
+        baseLocal,
+        wb?.local.ease,
+      );
+      activeDrag.mutated = true;
+      notify("full");
+    } else if (activeDrag.type === "boneMove") {
+      if (!anim && !isSetup) return;
+      const dxScreen = sx - activeDrag.startSx;
+      const dyScreen = sy - activeDrag.startSy;
+      if (dxScreen === 0 && dyScreen === 0) return;
+
+      const dxWorld = dxScreen / state.zoom;
+      const dyWorld = -dyScreen / state.zoom;
+      const { dx, dy } = worldDeltaToParentLocalDelta(
+        dxWorld,
+        dyWorld,
+        activeDrag.parentWorld,
+        activeDrag.dir,
+      );
+      const { world } = computeWorldBones(ch, evalAnim, evalFrame);
+      const wb = world.get(activeDrag.bone.id);
+      const baseLocal = wb?.local ?? {
+        ...activeDrag.bone.bindPose,
+        frame: evalFrame,
+      };
+
+      applyBoneTransform(
+        anim,
+        activeDrag.bone,
+        state.frame,
+        {
+          x: Math.round(activeDrag.startLocalX + dx),
+          y: Math.round(activeDrag.startLocalY + dy),
+        },
+        baseLocal,
+        wb?.local.ease,
+      );
+      activeDrag.mutated = true;
+      notify("full");
+    } else if (activeDrag.type === "ik") {
+      if (!anim && !isSetup) return;
+      if (Math.hypot(sx - activeDrag.downSx, sy - activeDrag.downSy) < 1e-3 && !activeDrag.mutated) {
+        return;
+      }
+      const origin = getOrigin(rect);
+      const pointerWx = ((sx - origin.x) / state.zoom) * activeDrag.dir;
+      const pointerWy = -(sy - origin.y) / state.zoom;
+      const targetPos = {
+        x: pointerWx + activeDrag.grabOffsetWorld.x,
+        y: pointerWy + activeDrag.grabOffsetWorld.y,
+      };
+
+      const { world } = computeWorldBones(ch, evalAnim, evalFrame);
+      const parentWb = world.get(activeDrag.parentBone.id);
+      const childWb = world.get(activeDrag.bone.id);
+      if (!parentWb || !childWb) return;
+      const grandparentWb = activeDrag.parentBone.parentId
+        ? world.get(activeDrag.parentBone.parentId)
+        : undefined;
+      const grandparentWorldRot = grandparentWb ? grandparentWb.rot : 0;
+
+      const currentEffectiveParentWorldRot = parentWb.rot + activeDrag.offsetDeg;
+      let currentEffectiveChildLocalRot = normalizeDeg(
+        childWb.rot - currentEffectiveParentWorldRot,
+      );
+      if (Math.abs(currentEffectiveChildLocalRot) <= 1e-3) {
+        currentEffectiveChildLocalRot = activeDrag.bendSign * 0.01;
+      } else {
+        activeDrag.bendSign = currentEffectiveChildLocalRot >= 0 ? 1 : -1;
+      }
+
+      const solved = solveTwoBoneIK(
+        { x: parentWb.x, y: parentWb.y },
+        { x: childWb.x, y: childWb.y },
+        targetPos,
+        activeDrag.upperLen,
+        activeDrag.lowerLen,
+        currentEffectiveParentWorldRot,
+        currentEffectiveChildLocalRot,
+        grandparentWorldRot,
+      );
+
+      const nextParentLocalRot = Math.round(
+        normalizeDeg(solved.parentLocalRot - activeDrag.offsetDeg),
+      );
+      const nextChildLocalRot = Math.round(
+        normalizeDeg(solved.childLocalRot + activeDrag.offsetDeg),
+      );
+
+      applyBoneTransform(
+        anim,
+        activeDrag.parentBone,
+        state.frame,
+        { rot: nextParentLocalRot },
+        parentWb.local,
+        parentWb.local.ease,
+      );
+      applyBoneTransform(
+        anim,
+        activeDrag.bone,
+        state.frame,
+        { rot: nextChildLocalRot },
+        childWb.local,
+        childWb.local.ease,
+      );
+      activeDrag.mutated = true;
+      notify("full");
+    } else if (activeDrag.type === "pivot") {
+      const dxScreen = sx - activeDrag.startSx;
+      const dyScreen = sy - activeDrag.startSy;
+      if (dxScreen === 0 && dyScreen === 0) return;
+      const part = ch.parts[activeDrag.partId];
+      if (!part) return;
+      const next = computePivotFromScreenDrag(
+        activeDrag.startPivotX,
+        activeDrag.startPivotY,
+        dxScreen,
+        dyScreen,
+        activeDrag.partW,
+        activeDrag.partH,
+        state.zoom,
+        activeDrag.boneWorld,
+        activeDrag.dir,
+      );
+      part.pivotX = next.pivotX;
+      part.pivotY = next.pivotY;
       activeDrag.mutated = true;
       notify("full");
     } else if (activeDrag.type === "box") {
-      if (!anim) return;
+      if (!anim || isSetup) return;
       const dxScreen = sx - activeDrag.startSx;
       const dyScreen = sy - activeDrag.startSy;
       if (dxScreen === 0 && dyScreen === 0) return;
@@ -966,17 +1488,50 @@ export function initViewport(
   });
 
   const endDrag = (e: PointerEvent) => {
-    if (dragState && canvas.hasPointerCapture(e.pointerId)) {
+    const activeDrag = dragState;
+    if (activeDrag && canvas.hasPointerCapture(e.pointerId)) {
       canvas.releasePointerCapture(e.pointerId);
     }
+    const rect = canvas.getBoundingClientRect();
+    const ux = e.clientX - rect.left;
+    const uy = e.clientY - rect.top;
+
     if (
-      dragState &&
-      (dragState.type === "mesh" ||
-        dragState.type === "bone" ||
-        dragState.type === "box") &&
-      dragState.mutated
+      activeDrag &&
+      (activeDrag.type === "bone" ||
+        activeDrag.type === "boneMove" ||
+        activeDrag.type === "ik")
     ) {
-      pushHistory(dragState.beforeSnapshot);
+      if (activeDrag.mutated) {
+        pushHistory(activeDrag.beforeSnapshot);
+        saveToLocalStorage();
+        notify("full");
+      } else if (
+        e.type === "pointerup" &&
+        activeDrag.wasAlreadySelected &&
+        activeDrag.overlappingBoneIds.length > 1 &&
+        Math.hypot(ux - activeDrag.downSx, uy - activeDrag.downSy) <= 4
+      ) {
+        const state = getState();
+        const curIdx = activeDrag.overlappingBoneIds.indexOf(
+          state.selectedBoneId ?? "",
+        );
+        if (curIdx >= 0) {
+          state.selectedBoneId =
+            activeDrag.overlappingBoneIds[
+              (curIdx + 1) % activeDrag.overlappingBoneIds.length
+            ];
+          notify("full");
+        }
+      }
+    } else if (
+      activeDrag &&
+      (activeDrag.type === "mesh" ||
+        activeDrag.type === "box" ||
+        activeDrag.type === "pivot") &&
+      activeDrag.mutated
+    ) {
+      pushHistory(activeDrag.beforeSnapshot);
       saveToLocalStorage();
       notify("full");
     }

@@ -174,3 +174,27 @@ export interface ExportPayload {
   animationName: string;
   animation: AnimationSpec;
 }
+
+export type SyncEventSource = "ai" | "human";
+
+export type SyncEventType =
+  | "character.updated"
+  | "character.deleted"
+  | "animation.updated"
+  | "animation.deleted"
+  | "asset.updated";
+
+export interface SyncChangeEvent {
+  type: SyncEventType;
+  characterId?: string;
+  animationName?: string;
+  assetKey?: string;
+  updatedAt: string;
+  source: SyncEventSource;
+  clientId?: string;
+}
+
+export type SyncServerMessage =
+  | { kind: "connected"; timestamp: string }
+  | { kind: "change"; event: SyncChangeEvent }
+  | { kind: "pong"; timestamp: string };

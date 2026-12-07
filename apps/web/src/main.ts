@@ -1,3 +1,4 @@
+import type { SyncChangeEvent } from "@motion-editor/shared";
 import "./styles.css";
 import {
   createAnimationSnapshot,
@@ -7,6 +8,7 @@ import {
   fetchCharactersResult,
   fetchHealth,
   getConnectionConfig,
+  invalidateAssetUrlCache,
   saveAnimation,
   saveCharacter,
   setConnectionConfig,
@@ -16,14 +18,24 @@ import { patchHtml } from "./dom-patch";
 import { initExporter, openExportDialog, openImportDialog } from "./exporter";
 import { initInspector, renderInspector, renderLists } from "./inspector";
 import {
+  applyRemoteCharacter,
+  applyRemoteCharacterDeleted,
   canRedo,
   canUndo,
+  clearCharacterDirty,
   clearHistory,
+  clearPendingRemoteUpdate,
   copySelectedKeys,
   deleteSelectedKey,
+  getAllPendingRemoteUpdates,
   getAnim,
   getChar,
+  getImageKey,
+  getPendingRemoteUpdate,
   getState,
+  hasAnyDirtyCharacters,
+  isCharacterDirty,
+  markCharacterDirty,
   notify,
   nudgeSelectedKeys,
   pasteCopiedKeys,
@@ -36,6 +48,7 @@ import {
   setActiveCharacter,
   setPartImage,
   setPausedAtFrame,
+  setPendingRemoteUpdate,
   setSyncState,
   stop,
   subscribe,
@@ -43,6 +56,7 @@ import {
   undo,
   type StoreEvent,
 } from "./store";
+import { SyncClient } from "./syncClient";
 import { initTimeline, renderTimeline, syncPlaybackUI } from "./timeline";
 import { initViewport, renderViewport } from "./viewport";
 import { importCharacterZip, loadCharacterImagesFromWorker } from "./zipClient";
@@ -86,7 +100,12 @@ const partFileInput = requireEl<HTMLInputElement>("partFileInput");
 const showAllSlotsBtn = requireEl<HTMLButtonElement>("showAllSlotsBtn");
 const slotListEl = requireEl<HTMLElement>("slotList");
 
+const editModeAnimateBtn = requireEl<HTMLButtonElement>("editModeAnimateBtn");
+const editModeSetupBtn = requireEl<HTMLButtonElement>("editModeSetupBtn");
 const toolSelectBtn = requireEl<HTMLButtonElement>("toolSelectBtn");
+const toolBoneMoveBtn = requireEl<HTMLButtonElement>("toolBoneMoveBtn");
+const toolIkBtn = requireEl<HTMLButtonElement>("toolIkBtn");
+const toolPivotBtn = requireEl<HTMLButtonElement>("toolPivotBtn");
 const toolMeshBtn = requireEl<HTMLButtonElement>("toolMeshBtn");
 const toolBoxBtn = requireEl<HTMLButtonElement>("toolBoxBtn");
 const undoBtn = requireEl<HTMLButtonElement>("undoBtn");
@@ -150,7 +169,12 @@ const snapshotTargetInfo = requireEl<HTMLElement>("snapshotTargetInfo");
 const snapshotNoteInput = requireEl<HTMLInputElement>("snapshotNoteInput");
 
 const toastBanner = requireEl<HTMLElement>("toastBanner");
+const remoteConflictBanner = requireEl<HTMLElement>("remoteConflictBanner");
+const remoteConflictText = requireEl<HTMLElement>("remoteConflictText");
+const applyRemoteConflictBtn = requireEl<HTMLButtonElement>("applyRemoteConflictBtn");
+const dismissRemoteConflictBtn = requireEl<HTMLButtonElement>("dismissRemoteConflictBtn");
 let toastTimer: number | undefined;
+let displayedConflictCharId: string | null = null;
 
 function showToast(message: string, isError = false): void {
   toastBanner.textContent = message;
@@ -162,6 +186,27 @@ function showToast(message: string, isError = false): void {
   toastTimer = window.setTimeout(() => {
     toastBanner.hidden = true;
   }, 4500);
+}
+
+function syncToolButtons(): void {
+  const state = getState();
+  editModeAnimateBtn.classList.toggle("active", state.editPoseMode === "animate");
+  editModeSetupBtn.classList.toggle("active", state.editPoseMode === "setup");
+  editModeSetupBtn.classList.toggle("setup-active", state.editPoseMode === "setup");
+  viewportHudBadge.classList.toggle("setup-mode", state.editPoseMode === "setup");
+
+  toolSelectBtn.classList.toggle(
+    "active",
+    state.toolMode === "bone" && state.boneDragMode === "rotate",
+  );
+  toolBoneMoveBtn.classList.toggle(
+    "active",
+    state.toolMode === "bone" && state.boneDragMode === "move",
+  );
+  toolIkBtn.classList.toggle("active", state.toolMode === "ik");
+  toolPivotBtn.classList.toggle("active", state.toolMode === "pivot");
+  toolMeshBtn.classList.toggle("active", state.toolMode === "mesh");
+  toolBoxBtn.classList.toggle("active", state.toolMode === "box");
 }
 
 function syncSelectors(): void {
@@ -190,9 +235,7 @@ function syncSelectors(): void {
       .join(""),
   );
 
-  toolSelectBtn.classList.toggle("active", state.toolMode === "bone");
-  toolMeshBtn.classList.toggle("active", state.toolMode === "mesh");
-  toolBoxBtn.classList.toggle("active", state.toolMode === "box");
+  syncToolButtons();
   const selectedSlot = ch.slots.find((s) => s.id === state.selectedSlotId) ?? null;
   const selectedPart = selectedSlot ? ch.parts[selectedSlot.partId] : undefined;
   if (selectedPart) {
@@ -224,9 +267,52 @@ function syncWorkerBadge(): void {
   }
 }
 
+function syncSaveButtonUI(): void {
+  const state = getState();
+  if (isCharacterDirty(state.activeCharId)) {
+    saveBtn.classList.add("save-dirty");
+    saveBtn.textContent = "保存 ●";
+    saveBtn.title = "未保存の変更があります（クリックして Worker に保存）";
+  } else if (hasAnyDirtyCharacters()) {
+    saveBtn.classList.add("save-dirty");
+    saveBtn.textContent = "保存 (他キャラ未保存)";
+    saveBtn.title = "他のキャラに未保存の変更があります";
+  } else {
+    saveBtn.classList.remove("save-dirty");
+    saveBtn.textContent = "保存";
+    saveBtn.title = "現在の変更を保存";
+  }
+}
+
+function syncRemoteConflictBanner(): void {
+  const state = getState();
+  const activePending = getPendingRemoteUpdate(state.activeCharId);
+  const pending = activePending
+    ? { characterId: state.activeCharId, event: activePending }
+    : getAllPendingRemoteUpdates()[0] ?? null;
+
+  if (!pending) {
+    displayedConflictCharId = null;
+    remoteConflictBanner.hidden = true;
+    return;
+  }
+
+  displayedConflictCharId = pending.characterId;
+  const targetChar = state.characters.find((c) => c.id === pending.characterId);
+  const charLabel = targetChar?.name || pending.characterId;
+  const actor = pending.event.source === "ai" ? "AI" : "リモート";
+  const action =
+    pending.event.type === "character.deleted" ? "削除しました" : "更新しました";
+
+  remoteConflictText.textContent = `${actor} が「${charLabel}」を${action}（未保存の変更があるため自動反映を保留中）`;
+  remoteConflictBanner.hidden = false;
+}
+
 function renderAll(): void {
   syncSelectors();
   syncWorkerBadge();
+  syncSaveButtonUI();
+  syncRemoteConflictBanner();
   renderLists();
   renderInspector();
   renderTimeline();
@@ -243,18 +329,127 @@ function handleStoreEvent(event: StoreEvent): void {
     renderViewport();
   } else if (event === "sync") {
     syncWorkerBadge();
+    syncSaveButtonUI();
+    syncRemoteConflictBanner();
   }
 }
+
+async function syncMissingRemoteCharacters(): Promise<void> {
+  const charsRes = await fetchCharactersResult();
+  if (!charsRes.ok || !charsRes.data) return;
+
+  let updated = false;
+  for (const summary of charsRes.data) {
+    if (isCharacterDirty(summary.id)) {
+      continue;
+    }
+    const remoteChar = await fetchCharacter(summary.id);
+    if (!remoteChar || isCharacterDirty(remoteChar.id)) {
+      continue;
+    }
+    applyRemoteCharacter(remoteChar);
+    updated = true;
+    void loadCharacterImagesFromWorker(remoteChar);
+  }
+
+  if (updated) {
+    saveToLocalStorage();
+    notify("full");
+  }
+}
+
+function handleRemoteChange(event: SyncChangeEvent): void {
+  if (event.type === "asset.updated") {
+    if (!event.assetKey) return;
+    const ch = getChar();
+    const state = getState();
+    let hasMatch = false;
+    for (const [partId, part] of Object.entries(ch.parts ?? {})) {
+      if (part.r2Key === event.assetKey) {
+        hasMatch = true;
+        state.partImages.delete(getImageKey(ch.id, part.id || partId));
+      }
+    }
+    if (hasMatch) {
+      invalidateAssetUrlCache(event.assetKey);
+      void loadCharacterImagesFromWorker(ch);
+    }
+    return;
+  }
+
+  const charId = event.characterId;
+  if (!charId) return;
+
+  if (event.type === "character.deleted") {
+    if (isCharacterDirty(charId)) {
+      setPendingRemoteUpdate(charId, event);
+      showToast("リモートでキャラ削除がありましたが、未保存の編集があるため保留しました。");
+      return;
+    }
+    const deleted = applyRemoteCharacterDeleted(charId);
+    if (deleted) {
+      saveToLocalStorage();
+      notify("full");
+      void loadCharacterImagesFromWorker(getChar());
+      showToast(
+        event.source === "ai"
+          ? "AI によるキャラ削除を反映しました。"
+          : "リモートのキャラ削除を反映しました。",
+      );
+    }
+    return;
+  }
+
+  if (
+    event.type === "character.updated" ||
+    event.type === "animation.updated" ||
+    event.type === "animation.deleted"
+  ) {
+    if (isCharacterDirty(charId)) {
+      setPendingRemoteUpdate(charId, event);
+      showToast("リモートで更新がありましたが、未保存の編集があるため保留しました。");
+      return;
+    }
+
+    void (async () => {
+      const remoteChar = await fetchCharacter(charId);
+      if (!remoteChar) return;
+      if (isCharacterDirty(charId)) {
+        setPendingRemoteUpdate(charId, event);
+        showToast("リモートで更新がありましたが、未保存の編集があるため保留しました。");
+        return;
+      }
+      applyRemoteCharacter(remoteChar);
+      void loadCharacterImagesFromWorker(remoteChar);
+      saveToLocalStorage();
+      notify("full");
+      showToast(
+        event.source === "ai"
+          ? "AI の変更を自動反映しました。"
+          : "リモートの変更を反映しました。",
+      );
+    })();
+  }
+}
+
+const syncClient = new SyncClient({
+  onRemoteChange: handleRemoteChange,
+  onReconnect: () => {
+    void syncMissingRemoteCharacters();
+  },
+});
 
 async function checkWorkerConnection(): Promise<void> {
   const health = await fetchHealth(2500);
   if (!health) {
+    syncClient.disconnect();
     setSyncState(false, "local", "ローカルモード");
     return;
   }
 
   const charsRes = await fetchCharactersResult();
   if (!charsRes.ok) {
+    syncClient.disconnect();
     if (charsRes.status === 401) {
       setSyncState(
         true,
@@ -268,22 +463,28 @@ async function checkWorkerConnection(): Promise<void> {
   }
 
   setSyncState(true, "synced", "Worker接続中");
+  syncClient.connect();
+
   const remoteSummaries = charsRes.data ?? [];
   if (remoteSummaries.length === 0) {
     return;
   }
 
-  const state = getState();
   let updated = false;
   for (const summary of remoteSummaries) {
     const remoteChar = await fetchCharacter(summary.id);
     if (!remoteChar) continue;
-    const idx = state.characters.findIndex((c) => c.id === remoteChar.id);
-    if (idx >= 0) {
-      state.characters[idx] = remoteChar;
-    } else {
-      state.characters.push(remoteChar);
+    if (isCharacterDirty(remoteChar.id)) {
+      setPendingRemoteUpdate(remoteChar.id, {
+        type: "character.updated",
+        characterId: remoteChar.id,
+        updatedAt: summary.updatedAt ?? new Date().toISOString(),
+        source: "human",
+      });
+      continue;
     }
+    applyRemoteCharacter(remoteChar);
+    clearCharacterDirty(remoteChar.id, false);
     updated = true;
     void loadCharacterImagesFromWorker(remoteChar);
   }
@@ -346,6 +547,8 @@ async function syncCurrentToWorker(): Promise<{
     }
   }
 
+  clearCharacterDirty(ch.id, false);
+  clearPendingRemoteUpdate(ch.id, false);
   setSyncState(true, "synced", "Worker 同期済み");
   return { ok: true, savedLocal, offline: false };
 }
@@ -612,6 +815,41 @@ importJsonBtn.addEventListener("click", openImportDialog);
 saveBtn.addEventListener("click", () => {
   void handleSave();
 });
+applyRemoteConflictBtn.addEventListener("click", () => {
+  void (async () => {
+    const targetCharId = displayedConflictCharId;
+    if (!targetCharId) return;
+    const pending = getPendingRemoteUpdate(targetCharId);
+    if (!pending) {
+      clearPendingRemoteUpdate(targetCharId);
+      return;
+    }
+
+    if (pending.type === "character.deleted") {
+      applyRemoteCharacterDeleted(targetCharId);
+      saveToLocalStorage();
+      notify("full");
+      void loadCharacterImagesFromWorker(getChar());
+      showToast("サーバー側の削除を反映しました。");
+      return;
+    }
+
+    const remoteChar = await fetchCharacter(targetCharId);
+    if (!remoteChar) {
+      showToast("最新データの取得に失敗しました。", true);
+      return;
+    }
+    applyRemoteCharacter(remoteChar);
+    void loadCharacterImagesFromWorker(remoteChar);
+    saveToLocalStorage();
+    notify("full");
+    showToast("最新の変更を取り込みました。");
+  })();
+});
+dismissRemoteConflictBtn.addEventListener("click", () => {
+  if (!displayedConflictCharId) return;
+  clearPendingRemoteUpdate(displayedConflictCharId);
+});
 snapshotBtn.addEventListener("click", openSnapshotDialog);
 connectionSettingsBtn.addEventListener("click", openConnectionDialog);
 workerStatusBadge.addEventListener("click", openConnectionDialog);
@@ -631,6 +869,7 @@ connectionForm.addEventListener("submit", (e) => {
     authToken: connTokenInput.value,
   });
   connectionDialog.close();
+  syncClient.disconnect();
   setSyncState(false, "syncing", "再接続中...");
   void checkWorkerConnection().then(() => {
     const st = getState();
@@ -732,6 +971,7 @@ partFileInput.addEventListener("change", () => {
       }
     }
 
+    markCharacterDirty(ch.id, false);
     saveToLocalStorage();
     notify("full");
   };
@@ -739,8 +979,37 @@ partFileInput.addEventListener("change", () => {
   img.src = url;
 });
 
+editModeAnimateBtn.addEventListener("click", () => {
+  getState().editPoseMode = "animate";
+  notify("full");
+});
+
+editModeSetupBtn.addEventListener("click", () => {
+  getState().editPoseMode = "setup";
+  notify("full");
+});
+
 toolSelectBtn.addEventListener("click", () => {
-  getState().toolMode = "bone";
+  const state = getState();
+  state.toolMode = "bone";
+  state.boneDragMode = "rotate";
+  notify("full");
+});
+
+toolBoneMoveBtn.addEventListener("click", () => {
+  const state = getState();
+  state.toolMode = "bone";
+  state.boneDragMode = "move";
+  notify("full");
+});
+
+toolIkBtn.addEventListener("click", () => {
+  getState().toolMode = "ik";
+  notify("full");
+});
+
+toolPivotBtn.addEventListener("click", () => {
+  getState().toolMode = "pivot";
   notify("full");
 });
 

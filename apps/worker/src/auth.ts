@@ -66,13 +66,20 @@ export async function authorizeRequest(
   request: Request,
   env: Env,
   corsHeaders: HeadersInit,
+  options?: { allowQueryToken?: boolean },
 ): Promise<Response | null> {
   const expectedToken = env.API_AUTH_TOKEN?.trim();
 
   if (expectedToken) {
     const authHeader = request.headers.get("Authorization") ?? "";
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    const providedToken = match?.[1]?.trim();
+    let providedToken = match?.[1]?.trim();
+
+    if (!providedToken && options?.allowQueryToken) {
+      const url = new URL(request.url);
+      providedToken = url.searchParams.get("token")?.trim() || undefined;
+    }
+
     if (!providedToken) {
       return unauthorizedResponse(corsHeaders);
     }
