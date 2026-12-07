@@ -26,6 +26,14 @@ import {
   type SlotSpec,
 } from "@motion-editor/shared";
 import {
+  buildCreatePartImagePromptText,
+  buildPartImageGuideData,
+  buildPlanCharacterPartAssetsPromptText,
+  CHARACTER_IMAGE_GUIDE_URI_TEMPLATE,
+  ImageGuideError,
+  PART_IMAGE_GUIDE_URI,
+} from "./imageGuide";
+import {
   attachPartAsset,
   createSnapshot,
   getAnimation,
@@ -33,6 +41,7 @@ import {
   getRevision,
   listCharacters,
   listRevisions,
+  MAX_D1_ASSET_BYTES,
   putAnimation,
   resolveMaxMcpAssetBytes,
   StorageError,
@@ -67,6 +76,7 @@ const MCP_INSTRUCTIONS = [
   "- Hitboxes/Hurtboxes: boxes and set_attack_window x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
   "- Animations: Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, upsert_mesh_keyframes) automatically create missing target animations by animationName.",
   "- Part images: Register part images via upload_part_asset (if inline SVG or data:image/... is passed to upsert_character parts[id].src, it is automatically stored as an asset with r2Key).",
+  "- Image creation guidance: Before creating/generating part images or writing image-generation prompts, call get_image_creation_guide (or read motion-editor://guides/part-image-creation). Art style is unconstrained; parts require transparent backgrounds, neutral bind pose, and joint overlap margins.",
   "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
 ].join("\n");
 
@@ -312,6 +322,32 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_image_creation_guide",
+    description:
+      "Return style-agnostic technical guidelines, asset limits, reusable English/Japanese prompt templates, and optional character/part-specific rig briefs for creating 2D motion editor part images. Call this before generating or requesting character part images.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: {
+          type: "string",
+          description:
+            "Optional character ID to include character-specific rig, slot, bone, pivot, and mesh briefs.",
+        },
+        partId: {
+          type: "string",
+          description:
+            "Optional part ID within the specified character (requires characterId).",
+        },
+        artStyle: {
+          type: "string",
+          description:
+            "Optional art style / taste description. Leave omitted when unspecified so the user's or project's own style is followed without restriction.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -931,7 +967,7 @@ function handleGetSchemaGuide(): McpToolResult {
     animationCreation:
       "Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes) automatically create missing target animations by animationName.",
     partAssets:
-      "Use upload_part_asset to attach part images (SVG or base64 PNG/WebP/JPEG/GIF). Inline data:image/... URIs or raw <svg> passed in upsert_character parts[id].src are automatically stored as assets with r2Key.",
+      "Call get_image_creation_guide before generating or preparing part images (art style is unconstrained; parts require transparent backgrounds, neutral bind pose, and joint overlap). Use upload_part_asset to attach part images (SVG or base64 PNG/WebP/JPEG/GIF). Inline data:image/... URIs or raw <svg> passed in upsert_character parts[id].src are automatically stored as assets with r2Key.",
     editingWorkflow: [
       "get_schema_guide (before converting/registering)",
       "get_character_rig / get_animation (when inspecting existing data)",
@@ -2800,6 +2836,65 @@ async function handleUploadPartAsset(
   );
 }
 
+async function handleGetImageCreationGuide(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  if (args.characterId !== undefined && typeof args.characterId !== "string") {
+    return toolError("characterId must be a string.");
+  }
+  if (args.partId !== undefined && typeof args.partId !== "string") {
+    return toolError("partId must be a string.");
+  }
+  if (args.artStyle !== undefined && typeof args.artStyle !== "string") {
+    return toolError("artStyle must be a string.");
+  }
+
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const partId = typeof args.partId === "string" ? args.partId.trim() : "";
+  const artStyle =
+    typeof args.artStyle === "string" ? args.artStyle.trim() : undefined;
+
+  if (args.partId !== undefined && !characterId) {
+    return toolError("partId requires characterId.");
+  }
+
+  let character: CharacterSpec | undefined;
+  if (characterId) {
+    const loaded = await getCharacter(env, characterId);
+    if (!loaded) {
+      return toolError(`Character not found: ${characterId}`);
+    }
+    character = loaded;
+    if (args.partId !== undefined && (!partId || !character.parts[partId])) {
+      return toolError(
+        `Part not found: ${partId || "(empty)"} in character ${characterId}`,
+      );
+    }
+  }
+
+  try {
+    const guide = buildPartImageGuideData({
+      maxMcpAssetBytes: resolveMaxMcpAssetBytes(env),
+      maxD1AssetBytes: MAX_D1_ASSET_BYTES,
+      artStyle,
+      character,
+      partId: partId || undefined,
+    });
+    return toolSuccess(
+      guide.markdown,
+      guide as unknown as Record<string, unknown>,
+      { omitJsonContent: true },
+    );
+  } catch (err) {
+    if (err instanceof ImageGuideError) {
+      return toolError(err.message);
+    }
+    throw err;
+  }
+}
+
 async function dispatchToolCall(
   env: Env,
   name: string,
@@ -2810,6 +2905,8 @@ async function dispatchToolCall(
       return handleListCharacters(env);
     case "get_schema_guide":
       return handleGetSchemaGuide();
+    case "get_image_creation_guide":
+      return handleGetImageCreationGuide(env, args);
     case "upsert_character":
       return handleUpsertCharacter(env, args);
     case "get_character_rig":
@@ -2836,6 +2933,72 @@ async function dispatchToolCall(
       return toolError(`Unknown MCP tool: ${name}`);
   }
 }
+
+const MCP_RESOURCES = [
+  {
+    uri: PART_IMAGE_GUIDE_URI,
+    name: "Part Image Creation Guide",
+    description:
+      "Style-agnostic technical guidelines, asset limits, and reusable English/Japanese prompt templates for creating 2D motion editor character part images.",
+    mimeType: "text/markdown",
+  },
+] as const;
+
+const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: CHARACTER_IMAGE_GUIDE_URI_TEMPLATE,
+    name: "Character Part Image Guide",
+    description:
+      "Character-specific part image creation guide including rig dimensions, normalized pivots, mesh grid settings, attached bones/slots, and suggested prompts.",
+    mimeType: "text/markdown",
+  },
+] as const;
+
+const MCP_PROMPTS = [
+  {
+    name: "create_part_image_prompt",
+    description:
+      "Generate style-agnostic instructions and image-generation prompt(s) for creating 2D motion editor part image(s), optionally tailored to a character and part.",
+    arguments: [
+      {
+        name: "characterId",
+        description:
+          "Optional character ID to include rig, pivot, and bone/slot context.",
+        required: false,
+      },
+      {
+        name: "partId",
+        description:
+          "Optional part ID within the character (requires characterId).",
+        required: false,
+      },
+      {
+        name: "artStyle",
+        description:
+          "Optional art style / taste description (unconstrained when omitted).",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "plan_character_part_assets",
+    description:
+      "Plan part image creation, style consistency, rig alignment, and upload workflow across all parts of a character.",
+    arguments: [
+      {
+        name: "characterId",
+        description: "Target character ID.",
+        required: true,
+      },
+      {
+        name: "artStyle",
+        description:
+          "Optional art style / taste description (unconstrained when omitted).",
+        required: false,
+      },
+    ],
+  },
+] as const;
 
 export async function handleMcpRequest(
   request: Request,
@@ -2875,6 +3038,8 @@ export async function handleMcpRequest(
         protocolVersion,
         capabilities: {
           tools: {},
+          resources: {},
+          prompts: {},
         },
         serverInfo: {
           name: "tool-2d-motion-editor-mcp",
@@ -2905,6 +3070,239 @@ export async function handleMcpRequest(
         : {};
     const result = await dispatchToolCall(env, toolName, args);
     return jsonRpcSuccess(id, result, corsHeaders);
+  }
+
+  if (method === "resources/list") {
+    return jsonRpcSuccess(id, { resources: MCP_RESOURCES }, corsHeaders);
+  }
+
+  if (method === "resources/templates/list") {
+    return jsonRpcSuccess(
+      id,
+      { resourceTemplates: MCP_RESOURCE_TEMPLATES },
+      corsHeaders,
+    );
+  }
+
+  if (method === "resources/read") {
+    const uri = typeof params.uri === "string" ? params.uri.trim() : "";
+    if (!uri) {
+      return jsonRpcError(id, -32602, "Invalid params: missing resource uri", corsHeaders);
+    }
+
+    if (uri === PART_IMAGE_GUIDE_URI) {
+      const guide = buildPartImageGuideData({
+        maxMcpAssetBytes: resolveMaxMcpAssetBytes(env),
+        maxD1AssetBytes: MAX_D1_ASSET_BYTES,
+      });
+      return jsonRpcSuccess(
+        id,
+        {
+          contents: [
+            {
+              uri,
+              mimeType: "text/markdown",
+              text: guide.markdown,
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    const charMatch = /^motion-editor:\/\/characters\/([^/]+)\/image-guide$/.exec(
+      uri,
+    );
+    if (charMatch) {
+      let characterId: string;
+      try {
+        characterId = decodeURIComponent(charMatch[1]);
+      } catch {
+        return jsonRpcError(id, -32002, `Resource not found: ${uri}`, corsHeaders);
+      }
+      const character = await getCharacter(env, characterId);
+      if (!character) {
+        return jsonRpcError(
+          id,
+          -32002,
+          `Resource not found: character "${characterId}" does not exist`,
+          corsHeaders,
+        );
+      }
+      const guide = buildPartImageGuideData({
+        maxMcpAssetBytes: resolveMaxMcpAssetBytes(env),
+        maxD1AssetBytes: MAX_D1_ASSET_BYTES,
+        character,
+      });
+      return jsonRpcSuccess(
+        id,
+        {
+          contents: [
+            {
+              uri,
+              mimeType: "text/markdown",
+              text: guide.markdown,
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    return jsonRpcError(id, -32002, `Resource not found: ${uri}`, corsHeaders);
+  }
+
+  if (method === "prompts/list") {
+    return jsonRpcSuccess(id, { prompts: MCP_PROMPTS }, corsHeaders);
+  }
+
+  if (method === "prompts/get") {
+    const promptName = typeof params.name === "string" ? params.name : "";
+    if (!promptName) {
+      return jsonRpcError(id, -32602, "Invalid params: missing prompt name", corsHeaders);
+    }
+    const promptArgs = isPlainObject(params.arguments) ? params.arguments : {};
+
+    if (
+      promptArgs.characterId !== undefined &&
+      typeof promptArgs.characterId !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: characterId must be a string",
+        corsHeaders,
+      );
+    }
+    if (promptArgs.partId !== undefined && typeof promptArgs.partId !== "string") {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: partId must be a string",
+        corsHeaders,
+      );
+    }
+    if (
+      promptArgs.artStyle !== undefined &&
+      typeof promptArgs.artStyle !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: artStyle must be a string",
+        corsHeaders,
+      );
+    }
+
+    const characterId =
+      typeof promptArgs.characterId === "string"
+        ? promptArgs.characterId.trim()
+        : "";
+    const partId =
+      typeof promptArgs.partId === "string" ? promptArgs.partId.trim() : "";
+    const artStyle =
+      typeof promptArgs.artStyle === "string"
+        ? promptArgs.artStyle.trim()
+        : undefined;
+
+    if (promptName === "create_part_image_prompt") {
+      if (promptArgs.partId !== undefined && !characterId) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: partId requires characterId",
+          corsHeaders,
+        );
+      }
+
+      let character: CharacterSpec | undefined;
+      if (characterId) {
+        const loaded = await getCharacter(env, characterId);
+        if (!loaded) {
+          return jsonRpcError(
+            id,
+            -32602,
+            `Invalid params: Character not found: ${characterId}`,
+            corsHeaders,
+          );
+        }
+        character = loaded;
+        if (promptArgs.partId !== undefined && (!partId || !character.parts[partId])) {
+          return jsonRpcError(
+            id,
+            -32602,
+            `Invalid params: Part not found: ${partId || "(empty)"} in character ${characterId}`,
+            corsHeaders,
+          );
+        }
+      }
+
+      const text = buildCreatePartImagePromptText({
+        maxMcpAssetBytes: resolveMaxMcpAssetBytes(env),
+        maxD1AssetBytes: MAX_D1_ASSET_BYTES,
+        artStyle,
+        character,
+        partId: partId || undefined,
+      });
+
+      return jsonRpcSuccess(
+        id,
+        {
+          description:
+            "Style-agnostic 2D motion editor part image creation prompt",
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text },
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    if (promptName === "plan_character_part_assets") {
+      if (!characterId) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: characterId is required",
+          corsHeaders,
+        );
+      }
+      const character = await getCharacter(env, characterId);
+      if (!character) {
+        return jsonRpcError(
+          id,
+          -32602,
+          `Invalid params: Character not found: ${characterId}`,
+          corsHeaders,
+        );
+      }
+
+      const text = buildPlanCharacterPartAssetsPromptText({
+        maxMcpAssetBytes: resolveMaxMcpAssetBytes(env),
+        maxD1AssetBytes: MAX_D1_ASSET_BYTES,
+        character,
+        artStyle,
+      });
+
+      return jsonRpcSuccess(
+        id,
+        {
+          description: `Part asset creation plan for ${character.name}`,
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text },
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    return jsonRpcError(id, -32602, `Prompt not found: ${promptName}`, corsHeaders);
   }
 
   return jsonRpcError(id, -32601, `Method not found: ${method}`, corsHeaders);

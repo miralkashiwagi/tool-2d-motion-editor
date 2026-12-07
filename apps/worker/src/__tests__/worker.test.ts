@@ -920,15 +920,21 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     const initJson = (await initRes.json()) as {
       result: {
         serverInfo: { name: string };
-        capabilities: { tools: object };
+        capabilities: { tools: object; resources?: object; prompts?: object };
         instructions?: string;
       };
     };
     expect(initJson.result.serverInfo.name).toBe("tool-2d-motion-editor-mcp");
+    expect(initJson.result.capabilities).toEqual({
+      tools: {},
+      resources: {},
+      prompts: {},
+    });
     expect(initJson.result.instructions).toContain("y-up");
     expect(initJson.result.instructions).toContain("deg");
     expect(initJson.result.instructions).toContain("ABSOLUTE");
     expect(initJson.result.instructions).toContain("get_schema_guide");
+    expect(initJson.result.instructions).toContain("get_image_creation_guide");
 
     const notifRes = await mcpCall("notifications/initialized", {}, null);
     expect(notifRes.status).toBe(202);
@@ -946,6 +952,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(toolNames).toEqual([
       "list_characters",
       "get_schema_guide",
+      "get_image_creation_guide",
       "upsert_character",
       "get_character_rig",
       "get_animation",
@@ -3064,6 +3071,9 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(json.result.structuredContent?.conventions?.partAssets).toContain(
       "upload_part_asset",
     );
+    expect(json.result.structuredContent?.conventions?.partAssets).toContain(
+      "get_image_creation_guide",
+    );
     expect(json.result.structuredContent?.conventions?.editingWorkflow).toEqual(
       expect.arrayContaining([
         expect.stringContaining("upload_part_asset"),
@@ -3210,5 +3220,346 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "temp_attack",
       "template_walk",
     ]);
+  });
+
+  it("returns style-agnostic part image guide via get_image_creation_guide (generic & custom MAX_MCP_ASSET_BYTES)", async () => {
+    const env: Env = { ...createTestEnv(), MAX_MCP_ASSET_BYTES: "131072" };
+    const res = await callWorker(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_image_creation_guide", arguments: {} },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      result: {
+        isError?: boolean;
+        content: Array<{ type: string; text: string }>;
+        structuredContent: {
+          guideUri: string;
+          stylePolicy: {
+            artStyleConstrained: boolean;
+            artStyle: string | null;
+            summary: string;
+          };
+          technicalGuidelines: Record<string, string>;
+          assetLimits: {
+            supportedMimeTypes: string[];
+            maxMcpAssetBytes: number;
+            maxD1AssetBytes: number;
+          };
+          promptTemplates: {
+            artStylePlaceholder: string;
+            english: { template: string; negativeOrAvoid: string[] };
+            japanese: { template: string; negativeOrAvoid: string[] };
+          };
+          characterBrief?: unknown;
+        };
+      };
+    };
+
+    expect(json.result.isError).not.toBe(true);
+    const text = json.result.content[0].text;
+    expect(text).toContain("Art Style Policy (Unconstrained)");
+    expect(text).toContain("のりしろ");
+    expect(text).toContain("chroma-key");
+
+    const sc = json.result.structuredContent;
+    expect(sc.guideUri).toBe("motion-editor://guides/part-image-creation");
+    expect(sc.stylePolicy.artStyleConstrained).toBe(false);
+    expect(sc.stylePolicy.artStyle).toBeNull();
+    expect(sc.stylePolicy.summary.toLowerCase()).toContain("unconstrained");
+    expect(sc.assetLimits.maxMcpAssetBytes).toBe(131072);
+    expect(sc.assetLimits.maxD1AssetBytes).toBe(MAX_D1_ASSET_BYTES);
+    expect(sc.assetLimits.supportedMimeTypes).toEqual([
+      "image/png",
+      "image/webp",
+      "image/jpeg",
+      "image/gif",
+      "image/svg+xml",
+    ]);
+    expect(sc.promptTemplates.artStylePlaceholder).toBe("{artStyle}");
+    expect(sc.promptTemplates.english.template).toContain("{artStyle}");
+    expect(sc.promptTemplates.japanese.template).toContain("{artStyle}");
+    expect(sc.promptTemplates.english.negativeOrAvoid.length).toBeGreaterThan(0);
+    expect(sc.promptTemplates.japanese.negativeOrAvoid.length).toBeGreaterThan(0);
+    expect(sc.characterBrief).toBeUndefined();
+  });
+
+  it("supports characterId, partId, artStyle, and error validation in get_image_creation_guide", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    dragon.parts.body.r2Key = "projects/default/characters/enemy_dragon/parts/body.png";
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const callGuide = async (args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_image_creation_guide", arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: {
+            stylePolicy?: { artStyleConstrained: boolean; artStyle: string | null };
+            characterBrief?: {
+              characterId: string;
+              name: string;
+              facing: string;
+              artStyle?: string;
+              targetPartId?: string;
+              parts: Array<{
+                id: string;
+                hasAsset: boolean;
+                slots: Array<{ slotId: string; boneId: string; zOrder: number }>;
+                bones: Array<{ id: string; role: string }>;
+                rigHints: string[];
+                suggestedPrompt: { english: string; japanese: string };
+              }>;
+            };
+          };
+        };
+      };
+    };
+
+    const fullChar = await callGuide({
+      characterId: "enemy_dragon",
+      artStyle: "16-bit pixel art",
+    });
+    expect(fullChar.result.isError).not.toBe(true);
+    expect(fullChar.result.structuredContent?.stylePolicy?.artStyleConstrained).toBe(false);
+    expect(fullChar.result.structuredContent?.stylePolicy?.artStyle).toBe(
+      "16-bit pixel art",
+    );
+    const brief = fullChar.result.structuredContent?.characterBrief;
+    expect(brief?.characterId).toBe("enemy_dragon");
+    expect(brief?.facing).toBe("right");
+    expect(brief?.artStyle).toBe("16-bit pixel art");
+    expect(brief?.parts).toHaveLength(2);
+    const bodyPart = brief?.parts.find((p) => p.id === "body");
+    const wingPart = brief?.parts.find((p) => p.id === "wing_front");
+    expect(bodyPart?.hasAsset).toBe(true);
+    expect(wingPart?.hasAsset).toBe(false);
+    expect(wingPart?.slots[0]).toMatchObject({
+      slotId: "slot_wing",
+      boneId: "wing",
+    });
+    expect(wingPart?.bones[0]).toMatchObject({ id: "wing", role: "wing" });
+    expect(wingPart?.suggestedPrompt.english).toContain("16-bit pixel art");
+    expect(wingPart?.suggestedPrompt.japanese).toContain("16-bit pixel art");
+
+    const singlePart = await callGuide({
+      characterId: "enemy_dragon",
+      partId: "wing_front",
+    });
+    expect(singlePart.result.isError).not.toBe(true);
+    expect(singlePart.result.structuredContent?.characterBrief?.targetPartId).toBe(
+      "wing_front",
+    );
+    expect(singlePart.result.structuredContent?.characterBrief?.parts).toHaveLength(1);
+    expect(singlePart.result.structuredContent?.characterBrief?.parts[0].id).toBe(
+      "wing_front",
+    );
+
+    const missingChar = await callGuide({ characterId: "no_such_char" });
+    expect(missingChar.result.isError).toBe(true);
+    expect(missingChar.result.content[0].text).toContain("Character not found");
+
+    const missingPart = await callGuide({
+      characterId: "enemy_dragon",
+      partId: "no_such_part",
+    });
+    expect(missingPart.result.isError).toBe(true);
+    expect(missingPart.result.content[0].text).toContain("Part not found");
+
+    const partWithoutChar = await callGuide({ partId: "wing_front" });
+    expect(partWithoutChar.result.isError).toBe(true);
+    expect(partWithoutChar.result.content[0].text).toContain(
+      "partId requires characterId",
+    );
+  });
+
+  it("handles MCP resources/list, resources/templates/list, and resources/read", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const mcpCall = async (method: string, params?: unknown) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result?: Record<string, unknown>;
+        error?: { code: number; message: string };
+      };
+    };
+
+    const listRes = await mcpCall("resources/list");
+    expect(listRes.result?.resources).toEqual([
+      expect.objectContaining({
+        uri: "motion-editor://guides/part-image-creation",
+        mimeType: "text/markdown",
+      }),
+    ]);
+
+    const templatesRes = await mcpCall("resources/templates/list");
+    expect(templatesRes.result?.resourceTemplates).toEqual([
+      expect.objectContaining({
+        uriTemplate: "motion-editor://characters/{characterId}/image-guide",
+        mimeType: "text/markdown",
+      }),
+    ]);
+
+    const staticRead = await mcpCall("resources/read", {
+      uri: "motion-editor://guides/part-image-creation",
+    });
+    const staticContents = staticRead.result?.contents as Array<{
+      uri: string;
+      mimeType: string;
+      text: string;
+    }>;
+    expect(staticContents).toHaveLength(1);
+    expect(staticContents[0].mimeType).toBe("text/markdown");
+    expect(staticContents[0].text).toContain("Art Style Policy (Unconstrained)");
+
+    const charRead = await mcpCall("resources/read", {
+      uri: "motion-editor://characters/enemy_dragon/image-guide",
+    });
+    const charContents = charRead.result?.contents as Array<{
+      uri: string;
+      mimeType: string;
+      text: string;
+    }>;
+    expect(charContents).toHaveLength(1);
+    expect(charContents[0].text).toContain("Crimson Wyvern");
+    expect(charContents[0].text).toContain("wing_front");
+
+    const unknownCharRead = await mcpCall("resources/read", {
+      uri: "motion-editor://characters/unknown_id/image-guide",
+    });
+    expect(unknownCharRead.error?.code).toBe(-32002);
+
+    const unknownUriRead = await mcpCall("resources/read", {
+      uri: "motion-editor://guides/does-not-exist",
+    });
+    expect(unknownUriRead.error?.code).toBe(-32002);
+  });
+
+  it("handles MCP prompts/list and prompts/get with validation", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const mcpCall = async (method: string, params?: unknown) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result?: Record<string, unknown>;
+        error?: { code: number; message: string };
+      };
+    };
+
+    const listPrompts = await mcpCall("prompts/list");
+    const prompts = listPrompts.result?.prompts as Array<{ name: string }>;
+    expect(prompts.map((p) => p.name)).toEqual([
+      "create_part_image_prompt",
+      "plan_character_part_assets",
+    ]);
+
+    const genericPrompt = await mcpCall("prompts/get", {
+      name: "create_part_image_prompt",
+      arguments: {},
+    });
+    const genericMsgs = genericPrompt.result?.messages as Array<{
+      role: string;
+      content: { type: string; text: string };
+    }>;
+    expect(genericMsgs[0].role).toBe("user");
+    expect(genericMsgs[0].content.text).toContain("{artStyle}");
+    expect(genericMsgs[0].content.text).toContain("Do NOT force a fixed art style");
+
+    const specificPrompt = await mcpCall("prompts/get", {
+      name: "create_part_image_prompt",
+      arguments: {
+        characterId: "enemy_dragon",
+        partId: "wing_front",
+        artStyle: "watercolor painterly",
+      },
+    });
+    const specificMsgs = specificPrompt.result?.messages as Array<{
+      role: string;
+      content: { type: string; text: string };
+    }>;
+    expect(specificMsgs[0].content.text).toContain("wing_front");
+    expect(specificMsgs[0].content.text).toContain("watercolor painterly");
+    expect(specificMsgs[0].content.text).not.toContain("Dragon Body");
+
+    const planPrompt = await mcpCall("prompts/get", {
+      name: "plan_character_part_assets",
+      arguments: {
+        characterId: "enemy_dragon",
+      },
+    });
+    const planMsgs = planPrompt.result?.messages as Array<{
+      role: string;
+      content: { type: string; text: string };
+    }>;
+    expect(planMsgs[0].content.text).toContain("Crimson Wyvern");
+    expect(planMsgs[0].content.text).toContain("body");
+    expect(planMsgs[0].content.text).toContain("wing_front");
+    expect(planMsgs[0].content.text).toContain("UNCONSTRAINED");
+
+    const missingRequired = await mcpCall("prompts/get", {
+      name: "plan_character_part_assets",
+      arguments: {},
+    });
+    expect(missingRequired.error?.code).toBe(-32602);
+
+    const unknownPrompt = await mcpCall("prompts/get", {
+      name: "nonexistent_prompt",
+      arguments: {},
+    });
+    expect(unknownPrompt.error?.code).toBe(-32602);
   });
 });
