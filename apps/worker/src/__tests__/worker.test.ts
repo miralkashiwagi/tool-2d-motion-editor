@@ -3042,16 +3042,25 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
             partAssets?: string;
             editingWorkflow?: string[];
           };
+          examples?: {
+            upsert_character?: Record<string, unknown>;
+          };
         };
       };
     };
 
     const text = json.result.content[0]?.text ?? "";
-    expect(text).toContain("placeholder_idle");
+    expect(text).not.toContain("placeholder_idle");
     expect(text).toContain("upload_part_asset");
-    expect(json.result.structuredContent?.conventions?.animationCreation).toContain(
-      "placeholder_idle",
-    );
+    const animationCreation =
+      json.result.structuredContent?.conventions?.animationCreation ?? "";
+    expect(animationCreation).not.toContain("placeholder_idle");
+    expect(animationCreation.toLowerCase()).toContain("omit");
+    expect(animationCreation).toContain("upsert_bone_keyframes");
+    expect(animationCreation).toContain("set_attack_window");
+    expect(
+      json.result.structuredContent?.examples?.upsert_character,
+    ).not.toHaveProperty("animations");
     expect(json.result.structuredContent?.conventions?.partAssets).toContain(
       "upload_part_asset",
     );
@@ -3060,5 +3069,146 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
         expect.stringContaining("upload_part_asset"),
       ]),
     );
+  });
+
+  it("skips empty placeholder animations in upsert_character with warnings while preserving real animations", async () => {
+    const env = createTestEnv();
+    const res = await callWorker(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "upsert_character",
+          arguments: {
+            id: "placeholder_guard_char",
+            name: "Placeholder Guard Char",
+            bones: [{ id: "root", role: "root", parentId: null, length: 0 }],
+            animations: {
+              placeholder_idle: {
+                durationFrames: 36,
+                loop: true,
+              },
+              dummy_anim: {
+                durationFrames: 24,
+                boneTracks: { root: [] },
+                boxes: [
+                  { id: "box_empty", type: "hitbox", boneId: "root", keys: [] },
+                ],
+              },
+              temp_idle: {
+                durationFrames: 30,
+                loop: true,
+                phases: [{ name: "idle", startFrame: 0, endFrame: 29 }],
+              },
+              slash: {
+                durationFrames: 20,
+                boneTracks: {
+                  root: [
+                    { frame: 0, rot: 0 },
+                    { frame: 10, rot: 45 },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      result: {
+        isError?: boolean;
+        structuredContent?: {
+          animationNames?: string[];
+          warnings?: string[];
+        };
+      };
+    };
+
+    expect(json.result.isError).not.toBe(true);
+    expect(json.result.structuredContent?.animationNames).toEqual(["slash"]);
+    expect(json.result.structuredContent?.warnings).toEqual([
+      'Skipped empty placeholder animation "placeholder_idle". Omit animations when registering a character rig; animation tools create target animations automatically.',
+      'Skipped empty placeholder animation "dummy_anim". Omit animations when registering a character rig; animation tools create target animations automatically.',
+      'Skipped empty placeholder animation "temp_idle". Omit animations when registering a character rig; animation tools create target animations automatically.',
+    ]);
+
+    const getCharRes = await callWorker(
+      env,
+      "/api/characters/placeholder_guard_char",
+    );
+    expect(getCharRes.status).toBe(200);
+    const charJson = (await getCharRes.json()) as { character: CharacterSpec };
+    expect(Object.keys(charJson.character.animations ?? {})).toEqual(["slash"]);
+  });
+
+  it("keeps non-empty placeholder-named animations and empty non-placeholder animations in upsert_character", async () => {
+    const env = createTestEnv();
+    const res = await callWorker(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "upsert_character",
+          arguments: {
+            id: "keep_valid_anims_char",
+            name: "Keep Valid Anims Char",
+            bones: [{ id: "root", role: "root", parentId: null, length: 0 }],
+            animations: {
+              temp_attack: {
+                durationFrames: 20,
+                boneTracks: {
+                  root: [{ frame: 0, rot: 15 }],
+                },
+              },
+              idle: {
+                durationFrames: 30,
+                loop: true,
+              },
+              template_walk: {
+                durationFrames: 24,
+                loop: true,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      result: {
+        isError?: boolean;
+        structuredContent?: {
+          animationNames?: string[];
+          warnings?: string[];
+        };
+      };
+    };
+
+    expect(json.result.isError).not.toBe(true);
+    expect(json.result.structuredContent?.animationNames).toEqual([
+      "idle",
+      "temp_attack",
+      "template_walk",
+    ]);
+    expect(json.result.structuredContent?.warnings).toEqual([]);
+
+    const getCharRes = await callWorker(
+      env,
+      "/api/characters/keep_valid_anims_char",
+    );
+    expect(getCharRes.status).toBe(200);
+    const charJson = (await getCharRes.json()) as { character: CharacterSpec };
+    expect(Object.keys(charJson.character.animations ?? {})).toEqual([
+      "idle",
+      "temp_attack",
+      "template_walk",
+    ]);
   });
 });

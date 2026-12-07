@@ -65,7 +65,7 @@ const MCP_INSTRUCTIONS = [
   "- Part pivots: pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with image top-left origin (pivotX=0 left / 1 right, pivotY=0 top / 1 bottom).",
   "- Mesh deformation: meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
   "- Hitboxes/Hurtboxes: boxes and set_attack_window x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
-  "- Animations: When creating a new character, upsert_character.animations is optional (may be omitted). Do NOT register dummy/placeholder animations such as placeholder_idle; only register animations the user requested. set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create a new animation if animationName does not exist.",
+  "- Animations: Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, upsert_mesh_keyframes) automatically create missing target animations by animationName.",
   "- Part images: Register part images via upload_part_asset (if inline SVG or data:image/... is passed to upsert_character parts[id].src, it is automatically stored as an asset with r2Key).",
   "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
 ].join("\n");
@@ -318,7 +318,7 @@ const MCP_TOOLS = [
   {
     name: "upsert_character",
     description:
-      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. When creating a new character, omit animations rather than adding dummy/placeholder animations (like placeholder_idle) and create target animations directly via set_attack_window / upsert_bone_keyframes / upsert_mesh_keyframes. When updating an existing character, omitting animations preserves existing animations stored on the server. Inline data:image/... or raw <svg> in parts[id].src is automatically saved as an asset (or use upload_part_asset).",
+      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. Omit animations when registering a new character rig; set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create missing target animations by animationName. When updating an existing character, omitting animations preserves existing animations stored on the server. Inline data:image/... or raw <svg> in parts[id].src is automatically saved as an asset (or use upload_part_asset).",
     inputSchema: {
       type: "object",
       properties: {
@@ -492,7 +492,7 @@ const MCP_TOOLS = [
         animations: {
           type: "object",
           description:
-            "Optional object map of animationName -> AnimationSpec. May be omitted on creation—do NOT add dummy/placeholder animations like placeholder_idle; include only requested animations or create them directly with set_attack_window / upsert_bone_keyframes / upsert_mesh_keyframes. Validated strictly; if omitted on update, existing animations are preserved.",
+            "Optional object map of animationName -> AnimationSpec. Omit when registering a new character rig unless providing requested animations; set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create missing target animations by animationName. Validated strictly; if omitted on update, existing animations are preserved.",
           additionalProperties: ANIMATION_SPEC_SCHEMA,
         },
       },
@@ -929,7 +929,7 @@ function handleGetSchemaGuide(): McpToolResult {
     boxOffsetConvention:
       "boxes and set_attack_window (x, y, w, h) are y-up offsets from target boneId world position (rotation not applied), center-based w/h. startFrame..endFrame are inclusive.",
     animationCreation:
-      "When creating a new character, omit upsert_character.animations unless registering requested animations. Do NOT create dummy/placeholder animations (such as placeholder_idle); set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes create missing animations directly.",
+      "Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes) automatically create missing target animations by animationName.",
     partAssets:
       "Use upload_part_asset to attach part images (SVG or base64 PNG/WebP/JPEG/GIF). Inline data:image/... URIs or raw <svg> passed in upsert_character parts[id].src are automatically stored as assets with r2Key.",
     editingWorkflow: [
@@ -984,42 +984,6 @@ function handleGetSchemaGuide(): McpToolResult {
           pivotY: 0.9,
           meshCols: 4,
           meshRows: 4,
-        },
-      },
-      animations: {
-        tail_slam: {
-          durationFrames: 30,
-          loop: false,
-          phases: [
-            { name: "anticipation", startFrame: 0, endFrame: 9 },
-            { name: "active", startFrame: 10, endFrame: 16 },
-            { name: "recovery", startFrame: 17, endFrame: 29 },
-          ],
-          boneTracks: {
-            tail: [
-              { frame: 0, x: -12, y: 18, rot: -20, sx: 1, sy: 1, ease: "cubic-out" },
-              { frame: 10, x: -12, y: 18, rot: 75, sx: 1, sy: 1, ease: "linear" },
-            ],
-          },
-          meshTracks: {
-            slot_tail: [
-              { frame: 10, offsets: [{ c: 2, r: 0, dx: 6, dy: -4 }], ease: "cubic-out" },
-            ],
-          },
-          boxes: [
-            {
-              id: "hitbox_tail",
-              type: "hitbox",
-              boneId: "tail",
-              payload: { damage: 18 },
-              keys: [
-                { frame: 0, active: false, x: 24, y: 12, w: 50, h: 40 },
-                { frame: 10, active: true, x: 24, y: 12, w: 50, h: 40 },
-                { frame: 17, active: false, x: 24, y: 12, w: 50, h: 40 },
-              ],
-            },
-          ],
-          events: [{ frame: 10, name: "play_se", params: { cue: "tail_hit" } }],
         },
       },
     },
@@ -1571,6 +1535,37 @@ function parseInlinePartImageSrc(
   return null;
 }
 
+function isPlaceholderAnimationName(name: string): boolean {
+  return (
+    /(?:placeholder|dummy)/i.test(name) ||
+    /(?:^|[_\-\s])(?:temp|tmp)(?:$|[_\-\s])/i.test(name)
+  );
+}
+
+function isEmptyAnimationContent(anim: AnimationSpec): boolean {
+  const hasBoneKeys = Object.values(anim.boneTracks).some(
+    (keys) => keys.length > 0,
+  );
+  if (hasBoneKeys) return false;
+
+  const hasMeshKeys = Object.values(anim.meshTracks).some(
+    (keys) => keys.length > 0,
+  );
+  if (hasMeshKeys) return false;
+
+  const hasSlotOrderKeys = Object.values(anim.slotOrderTracks).some(
+    (keys) => keys.length > 0,
+  );
+  if (hasSlotOrderKeys) return false;
+
+  const hasBoxKeys = anim.boxes.some((box) => box.keys.length > 0);
+  if (hasBoxKeys) return false;
+
+  if (anim.events.length > 0) return false;
+
+  return true;
+}
+
 async function handleUpsertCharacter(
   env: Env,
   args: Record<string, unknown>,
@@ -1767,6 +1762,15 @@ async function handleUpsertCharacter(
       );
       if ("error" in validated) {
         return toolError(validated.error);
+      }
+      if (
+        isPlaceholderAnimationName(animName) &&
+        isEmptyAnimationContent(validated.animation)
+      ) {
+        warnings.push(
+          `Skipped empty placeholder animation "${animName}". Omit animations when registering a character rig; animation tools create target animations automatically.`,
+        );
+        continue;
       }
       animations[animName] = validated.animation;
     }
