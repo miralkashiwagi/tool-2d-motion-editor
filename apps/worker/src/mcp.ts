@@ -874,9 +874,22 @@ function toolError(text: string): McpToolResult {
 function toolSuccess(
   summary: string,
   structuredContent: Record<string, unknown>,
+  options?: {
+    omitJsonContent?: boolean;
+    contentData?: Record<string, unknown>;
+  },
 ): McpToolResult {
+  const content: Array<{ type: "text"; text: string }> = [
+    { type: "text", text: summary },
+  ];
+  if (!options?.omitJsonContent) {
+    content.push({
+      type: "text",
+      text: JSON.stringify(options?.contentData ?? structuredContent),
+    });
+  }
   return {
-    content: [{ type: "text", text: summary }],
+    content,
     structuredContent,
   };
 }
@@ -1093,11 +1106,15 @@ function handleGetSchemaGuide(): McpToolResult {
     "```",
   ].join("\n");
 
-  return toolSuccess(markdownGuide, {
-    conventions,
-    conversionChecklist,
-    examples,
-  });
+  return toolSuccess(
+    markdownGuide,
+    {
+      conventions,
+      conversionChecklist,
+      examples,
+    },
+    { omitJsonContent: true },
+  );
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
@@ -2582,7 +2599,7 @@ async function handleGetMotionDiff(
     summary = `${summary}\n\n## Recent Human Notes\n${notesBlock}`;
   }
 
-  return toolSuccess(summary, {
+  const diffPayload = {
     characterId,
     animationName,
     base: baseMeta,
@@ -2590,9 +2607,16 @@ async function handleGetMotionDiff(
     hasChanges,
     diff,
     ...(rigDiff ? { rigDiff } : {}),
-    summary,
     humanNotes,
-  });
+  };
+  return toolSuccess(
+    summary,
+    {
+      ...diffPayload,
+      summary,
+    },
+    { contentData: diffPayload },
+  );
 }
 
 async function handleGetExportPayload(
@@ -2620,10 +2644,14 @@ async function handleGetExportPayload(
   const payload = buildExportPayload(character, animationName, animation);
   const summary = buildMotionSummary(character, animationName, animation);
 
-  return toolSuccess(summary, {
-    payload,
+  return toolSuccess(
     summary,
-  });
+    {
+      payload,
+      summary,
+    },
+    { contentData: { payload } },
+  );
 }
 
 function decodeBase64ToBytes(raw: string): Uint8Array | null {

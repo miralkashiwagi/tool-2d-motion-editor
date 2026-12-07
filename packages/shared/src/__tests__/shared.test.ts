@@ -749,8 +749,8 @@ describe("diffAnimations & formatAnimationDiffSummary", () => {
     expect(diff.boneTracks).toEqual([
       {
         boneId: "wing",
-        addedFrames: [28],
-        removedFrames: [20],
+        addedFrames: [{ frame: 28, x: 0, y: 0, rot: -10, sx: 1, sy: 1 }],
+        removedFrames: [{ frame: 20, x: 0, y: 0, rot: 0, sx: 1, sy: 1 }],
         changedFrames: [
           {
             frame: 10,
@@ -764,9 +764,17 @@ describe("diffAnimations & formatAnimationDiffSummary", () => {
     expect(diff.meshTracks).toEqual([
       {
         partId: "slot_wing",
-        addedFrames: [16],
+        addedFrames: [
+          { frame: 16, offsets: [{ c: 2, r: 2, dx: 4, dy: 4 }] },
+        ],
         removedFrames: [],
-        changedFrames: [10],
+        changedFrames: [
+          {
+            frame: 10,
+            before: { frame: 10, offsets: [{ c: 3, r: 0, dx: 10, dy: 0 }] },
+            after: { frame: 10, offsets: [{ c: 3, r: 0, dx: 24, dy: -8 }] },
+          },
+        ],
       },
     ]);
 
@@ -810,8 +818,12 @@ describe("diffAnimations & formatAnimationDiffSummary", () => {
     expect(summary).toContain("Duration: 30F -> 34F");
     expect(summary).toContain("Loop: false -> true");
     expect(summary).toContain("`wing`:");
+    expect(summary).toContain("added [28F (x: 0, y: 0, rot: -10, sx: 1, sy: 1)]");
+    expect(summary).toContain("removed [20F (x: 0, y: 0, rot: 0, sx: 1, sy: 1)]");
     expect(summary).toContain("rot: 30 -> 65");
     expect(summary).toContain("`slot_wing`:");
+    expect(summary).toContain("added [16F (1 offset)]");
+    expect(summary).toContain("changed [10F (1 -> 1 offsets)]");
     expect(summary).toContain("hitbox_main");
     expect(summary).toContain("payload changed");
     expect(summary).toContain("spawn_vfx");
@@ -943,14 +955,14 @@ describe("slotOrderTracks diff & diffCharacterRigs", () => {
     expect(diff.slotOrderTracks).toEqual([
       {
         slotId: "slot_cape",
-        addedFrames: [5],
+        addedFrames: [{ frame: 5, zOrder: 5 }],
         removedFrames: [],
         changedFrames: [],
       },
       {
         slotId: "slot_wing",
-        addedFrames: [15],
-        removedFrames: [20],
+        addedFrames: [{ frame: 15, zOrder: 25 }],
+        removedFrames: [{ frame: 20, zOrder: 10 }],
         changedFrames: [
           {
             frame: 10,
@@ -966,9 +978,9 @@ describe("slotOrderTracks diff & diffCharacterRigs", () => {
       animationName: "flap",
     });
     expect(summary).toContain("## Slot Order Tracks");
-    expect(summary).toContain("`slot_cape`: added [5F]");
+    expect(summary).toContain("`slot_cape`: added [5F (zOrder: 5)]");
     expect(summary).toContain(
-      "`slot_wing`: added [15F] | removed [20F] | changed [10F (zOrder: 30 -> 45, ease: linear -> stepped)]",
+      "`slot_wing`: added [15F (zOrder: 25)] | removed [20F (zOrder: 10)] | changed [10F (zOrder: 30 -> 45, ease: linear -> stepped)]",
     );
   });
 

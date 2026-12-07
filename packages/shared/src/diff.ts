@@ -23,16 +23,22 @@ export interface BoneTrackFrameChange {
 
 export interface BoneTrackDiff {
   boneId: string;
-  addedFrames: number[];
-  removedFrames: number[];
+  addedFrames: BoneKeyframe[];
+  removedFrames: BoneKeyframe[];
   changedFrames: BoneTrackFrameChange[];
+}
+
+export interface MeshTrackFrameChange {
+  frame: number;
+  before: MeshKeyframe;
+  after: MeshKeyframe;
 }
 
 export interface MeshTrackDiff {
   partId: string;
-  addedFrames: number[];
-  removedFrames: number[];
-  changedFrames: number[];
+  addedFrames: MeshKeyframe[];
+  removedFrames: MeshKeyframe[];
+  changedFrames: MeshTrackFrameChange[];
 }
 
 export interface SlotOrderTrackFrameChange {
@@ -43,8 +49,8 @@ export interface SlotOrderTrackFrameChange {
 
 export interface SlotOrderTrackDiff {
   slotId: string;
-  addedFrames: number[];
-  removedFrames: number[];
+  addedFrames: SlotOrderKeyframe[];
+  removedFrames: SlotOrderKeyframe[];
   changedFrames: SlotOrderTrackFrameChange[];
 }
 
@@ -244,19 +250,19 @@ function diffBoneTrack(
 ): BoneTrackDiff | null {
   const beforeMap = indexByFrame(beforeKeys);
   const afterMap = indexByFrame(afterKeys);
-  const addedFrames: number[] = [];
-  const removedFrames: number[] = [];
+  const addedFrames: BoneKeyframe[] = [];
+  const removedFrames: BoneKeyframe[] = [];
   const changedFrames: BoneTrackFrameChange[] = [];
 
   for (const frame of sortedNumericUnion(beforeMap, afterMap)) {
     const b = beforeMap.get(frame);
     const a = afterMap.get(frame);
     if (!b && a) {
-      addedFrames.push(frame);
+      addedFrames.push(a);
       continue;
     }
     if (b && !a) {
-      removedFrames.push(frame);
+      removedFrames.push(b);
       continue;
     }
     if (!b || !a) continue;
@@ -324,19 +330,19 @@ function diffMeshTrack(
 ): MeshTrackDiff | null {
   const beforeMap = indexByFrame(beforeKeys);
   const afterMap = indexByFrame(afterKeys);
-  const addedFrames: number[] = [];
-  const removedFrames: number[] = [];
-  const changedFrames: number[] = [];
+  const addedFrames: MeshKeyframe[] = [];
+  const removedFrames: MeshKeyframe[] = [];
+  const changedFrames: MeshTrackFrameChange[] = [];
 
   for (const frame of sortedNumericUnion(beforeMap, afterMap)) {
     const b = beforeMap.get(frame);
     const a = afterMap.get(frame);
     if (!b && a) {
-      addedFrames.push(frame);
+      addedFrames.push(a);
     } else if (b && !a) {
-      removedFrames.push(frame);
+      removedFrames.push(b);
     } else if (b && a && !meshOffsetsEqual(b, a)) {
-      changedFrames.push(frame);
+      changedFrames.push({ frame, before: b, after: a });
     }
   }
 
@@ -358,19 +364,19 @@ function diffSlotOrderTrack(
 ): SlotOrderTrackDiff | null {
   const beforeMap = indexByFrame(beforeKeys);
   const afterMap = indexByFrame(afterKeys);
-  const addedFrames: number[] = [];
-  const removedFrames: number[] = [];
+  const addedFrames: SlotOrderKeyframe[] = [];
+  const removedFrames: SlotOrderKeyframe[] = [];
   const changedFrames: SlotOrderTrackFrameChange[] = [];
 
   for (const frame of sortedNumericUnion(beforeMap, afterMap)) {
     const b = beforeMap.get(frame);
     const a = afterMap.get(frame);
     if (!b && a) {
-      addedFrames.push(frame);
+      addedFrames.push(a);
       continue;
     }
     if (b && !a) {
-      removedFrames.push(frame);
+      removedFrames.push(b);
       continue;
     }
     if (!b || !a) continue;
@@ -652,6 +658,20 @@ function formatFrameList(frames: number[]): string {
   return frames.map((f) => `${f}F`).join(", ");
 }
 
+function formatBoneKeyframe(kf: BoneKeyframe): string {
+  const parts = [
+    `x: ${kf.x}`,
+    `y: ${kf.y}`,
+    `rot: ${kf.rot}`,
+    `sx: ${kf.sx}`,
+    `sy: ${kf.sy}`,
+  ];
+  if (kf.ease) {
+    parts.push(`ease: ${kf.ease}`);
+  }
+  return `${kf.frame}F (${parts.join(", ")})`;
+}
+
 function formatBoneDelta(change: BoneTrackFrameChange): string {
   const parts: string[] = [];
   for (const field of ["x", "y", "rot", "sx", "sy", "ease"] as const) {
@@ -660,6 +680,26 @@ function formatBoneDelta(change: BoneTrackFrameChange): string {
     }
   }
   return `${change.frame}F (${parts.join(", ")})`;
+}
+
+function formatMeshKeyframe(kf: MeshKeyframe): string {
+  const count = kf.offsets?.length ?? 0;
+  const label = `${count} offset${count === 1 ? "" : "s"}`;
+  return `${kf.frame}F (${label}${kf.ease ? `, ease: ${kf.ease}` : ""})`;
+}
+
+function formatMeshChange(change: MeshTrackFrameChange): string {
+  const beforeCount = change.before.offsets?.length ?? 0;
+  const afterCount = change.after.offsets?.length ?? 0;
+  return `${change.frame}F (${beforeCount} -> ${afterCount} offsets)`;
+}
+
+function formatSlotOrderKeyframe(kf: SlotOrderKeyframe): string {
+  const parts = [`zOrder: ${kf.zOrder}`];
+  if (kf.ease) {
+    parts.push(`ease: ${kf.ease}`);
+  }
+  return `${kf.frame}F (${parts.join(", ")})`;
 }
 
 function formatSlotOrderDelta(change: SlotOrderTrackFrameChange): string {
@@ -732,10 +772,14 @@ export function formatAnimationDiffSummary(
     for (const track of diff.boneTracks) {
       const details: string[] = [];
       if (track.addedFrames.length > 0) {
-        details.push(`added [${formatFrameList(track.addedFrames)}]`);
+        details.push(
+          `added [${track.addedFrames.map(formatBoneKeyframe).join("; ")}]`,
+        );
       }
       if (track.removedFrames.length > 0) {
-        details.push(`removed [${formatFrameList(track.removedFrames)}]`);
+        details.push(
+          `removed [${track.removedFrames.map(formatBoneKeyframe).join("; ")}]`,
+        );
       }
       if (track.changedFrames.length > 0) {
         details.push(
@@ -751,13 +795,19 @@ export function formatAnimationDiffSummary(
     for (const track of diff.meshTracks) {
       const details: string[] = [];
       if (track.addedFrames.length > 0) {
-        details.push(`added [${formatFrameList(track.addedFrames)}]`);
+        details.push(
+          `added [${track.addedFrames.map(formatMeshKeyframe).join("; ")}]`,
+        );
       }
       if (track.removedFrames.length > 0) {
-        details.push(`removed [${formatFrameList(track.removedFrames)}]`);
+        details.push(
+          `removed [${track.removedFrames.map(formatMeshKeyframe).join("; ")}]`,
+        );
       }
       if (track.changedFrames.length > 0) {
-        details.push(`changed [${formatFrameList(track.changedFrames)}]`);
+        details.push(
+          `changed [${track.changedFrames.map(formatMeshChange).join("; ")}]`,
+        );
       }
       lines.push(`- \`${track.partId}\`: ${details.join(" | ")}`);
     }
@@ -768,10 +818,14 @@ export function formatAnimationDiffSummary(
     for (const track of diff.slotOrderTracks) {
       const details: string[] = [];
       if (track.addedFrames.length > 0) {
-        details.push(`added [${formatFrameList(track.addedFrames)}]`);
+        details.push(
+          `added [${track.addedFrames.map(formatSlotOrderKeyframe).join("; ")}]`,
+        );
       }
       if (track.removedFrames.length > 0) {
-        details.push(`removed [${formatFrameList(track.removedFrames)}]`);
+        details.push(
+          `removed [${track.removedFrames.map(formatSlotOrderKeyframe).join("; ")}]`,
+        );
       }
       if (track.changedFrames.length > 0) {
         details.push(

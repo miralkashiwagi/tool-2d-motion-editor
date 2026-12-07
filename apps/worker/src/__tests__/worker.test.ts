@@ -1016,6 +1016,15 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       animationName: "idle",
     });
     expect(animRes.structuredContent.durationFrames).toBe(40);
+    expect(animRes.content).toHaveLength(2);
+    const animFromContent = JSON.parse(animRes.content[1].text) as {
+      durationFrames: number;
+      boneTracks: Record<string, unknown[]>;
+    };
+    expect(animFromContent.durationFrames).toBe(40);
+    expect(animFromContent.boneTracks).toEqual(
+      animRes.structuredContent.boneTracks,
+    );
 
     const snapRes = await callTool("create_snapshot", {
       characterId: "enemy_dragon",
@@ -1181,13 +1190,26 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     const diffObj = diffTool.structuredContent.diff as {
       hasChanges: boolean;
       durationFrames?: { before: number; after: number };
-      boneTracks: Array<{ boneId: string; addedFrames: number[] }>;
+      boneTracks: Array<{
+        boneId: string;
+        addedFrames: Array<{ frame: number; rot: number }>;
+      }>;
     };
     expect(diffObj.hasChanges).toBe(true);
     expect(diffObj.durationFrames).toEqual({ before: 36, after: 42 });
     expect(diffObj.boneTracks[0].boneId).toBe("wing");
-    expect(diffObj.boneTracks[0].addedFrames).toEqual([0, 12]);
+    expect(diffObj.boneTracks[0].addedFrames.map((k) => k.frame)).toEqual([
+      0, 12,
+    ]);
+    expect(typeof diffObj.boneTracks[0].addedFrames[0].rot).toBe("number");
     expect(diffTool.content[0].text).toContain("溜めを深くして振り抜き角度を増やした");
+    expect(diffTool.content).toHaveLength(2);
+    const diffContentJson = JSON.parse(diffTool.content[1].text) as Record<
+      string,
+      unknown
+    >;
+    expect(diffContentJson.summary).toBeUndefined();
+    expect(diffContentJson.diff).toEqual(diffTool.structuredContent.diff);
     expect(
       (diffTool.structuredContent.base as { id: string }).id,
     ).toBe(aiRevId);
@@ -2198,7 +2220,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(legacyDiffRes.structuredContent.hasChanges).toBe(true);
     expect(legacyDiffRes.structuredContent.rigDiff).toBeUndefined();
     expect(legacyDiffRes.content[0].text).toContain("## Slot Order Tracks");
-    expect(legacyDiffRes.content[0].text).toContain("`slot_wing`: added [10F]");
+    expect(legacyDiffRes.content[0].text).toContain("`slot_wing`: added [10F (zOrder:");
   });
 
   it("attaches part image assets via HTTP POST (raw binary and multipart) and preserves animations", async () => {
@@ -2603,6 +2625,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     // 1. get_schema_guide returns conventions, conversion checklist, and runnable examples
     const guideRes = await callMcp("get_schema_guide", {});
     expect(guideRes.result.isError).not.toBe(true);
+    expect(guideRes.result.content).toHaveLength(1);
     expect(guideRes.result.content[0]?.text).toContain("y-up");
     expect(guideRes.result.content[0]?.text).toContain("upsert_character");
     expect(guideRes.result.content[0]?.text).toContain("upsert_bone_keyframes");
