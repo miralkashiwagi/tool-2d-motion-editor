@@ -15,7 +15,7 @@ run_worker_first = ["/api/*", "/mcp", "/health"]
 [[d1_databases]]
 binding = "DB"
 database_name = "motion-editor-db"
-database_id = "local-dev-db"
+database_id = "f1ec4f9c-ee40-4e90-89d6-cfad8671abdf"
 
 [[r2_buckets]]
 binding = "BUCKET"
