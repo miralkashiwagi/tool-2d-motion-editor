@@ -9,6 +9,7 @@ import {
   getChar,
   getState,
   notify,
+  pushHistory,
   saveToLocalStorage,
   stop,
   upsertCharacter,
@@ -105,6 +106,7 @@ function applyImportedJson(): void {
     const ch = getChar();
 
     if (Array.isArray(parsed.characters) && parsed.characters.length > 0) {
+      pushHistory();
       state.characters = parsed.characters;
       const first = parsed.characters[0];
       state.activeCharId = first.id;
@@ -120,10 +122,11 @@ function applyImportedJson(): void {
       if (parsed.animation && parsed.animationName) {
         incoming.animations[parsed.animationName] = parsed.animation;
       }
-      upsertCharacter(incoming, parsed.animationName);
+      upsertCharacter(incoming, parsed.animationName, { recordHistory: true });
     } else if (isCharacterSpecLike(parsed)) {
-      upsertCharacter(parsed);
+      upsertCharacter(parsed, undefined, { recordHistory: true });
     } else if (parsed.animation && parsed.animationName) {
+      pushHistory();
       ch.animations = ch.animations ?? {};
       ch.animations[parsed.animationName] = parsed.animation;
       state.activeAnimName = parsed.animationName;
@@ -136,6 +139,7 @@ function applyImportedJson(): void {
       parsed.events
     ) {
       const current = getAnim(ch);
+      pushHistory();
       ch.animations = ch.animations ?? {};
       ch.animations[state.activeAnimName] = {
         durationFrames: parsed.durationFrames ?? current?.durationFrames ?? 36,

@@ -8,6 +8,7 @@ import {
   type BoneSpec,
   type BoxKeyframe,
   type CharacterSpec,
+  type CollisionBoxTrack,
   type EaseType,
 } from "@motion-editor/shared";
 import {
@@ -18,6 +19,8 @@ import {
   isBoneAiEdited,
   isSlotAiEdited,
   notify,
+  pushHistory,
+  resizePartMeshGrid,
   upsertBoneKeyAtFrame,
   upsertBoxKeyAtFrame,
   upsertMeshVertexAtFrame,
@@ -28,6 +31,7 @@ interface InspectorDom {
   charArchetypeBadge: HTMLElement;
   boneListEl: HTMLElement;
   slotListEl: HTMLElement;
+  showAllSlotsBtn: HTMLButtonElement;
   inspectorBodyEl: HTMLElement;
 }
 
@@ -45,6 +49,13 @@ function escapeHtml(raw: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function renderEyeSvg(visible: boolean): string {
+  if (visible) {
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  }
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.94 10.94 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.27"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 }
 
 function buildBoneTreeOrder(bones: BoneSpec[]): TreeBoneNode[] {
@@ -139,15 +150,26 @@ export function renderLists(): void {
     return za - zb;
   });
 
+  dom.showAllSlotsBtn.disabled = !ch.slots.some((s) => s.visible === false);
+
   dom.slotListEl.innerHTML = sortedSlots
     .map((s) => {
       const part = ch.parts[s.partId];
       const sel = s.id === state.selectedSlotId ? "selected" : "";
+      const isVisible = s.visible !== false;
+      const hiddenClass = isVisible ? "" : "is-hidden";
       const hasImg = Boolean(getPartImage(ch.id, s.partId));
       const zNow = anim ? Math.round(sampleSlotZOrder(anim, s, state.frame)) : s.zOrder;
       const aiEdited = isSlotAiEdited(anim, s.id);
-      return `<div class="list-item ${sel}" data-slot-id="${escapeHtml(s.id)}">
+      return `<div class="list-item ${sel} ${hiddenClass}" data-slot-id="${escapeHtml(s.id)}">
         <span class="list-item-main">
+          <button
+            type="button"
+            class="slot-vis-btn ${hiddenClass}"
+            data-vis-slot-id="${escapeHtml(s.id)}"
+            aria-label="${isVisible ? "パーツを非表示にする" : "パーツを表示する"}"
+            title="${isVisible ? "クリックで非表示" : "クリックで表示"}"
+          >${renderEyeSvg(isVisible)}</button>
           <b>${escapeHtml(part ? part.name : s.partId)}</b>
           <span class="badge">z:${zNow}</span>
         </span>
@@ -158,6 +180,18 @@ export function renderLists(): void {
       </div>`;
     })
     .join("");
+
+  dom.slotListEl.querySelectorAll<HTMLButtonElement>(".slot-vis-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const slotId = btn.dataset.visSlotId;
+      const slot = ch.slots.find((x) => x.id === slotId);
+      if (!slot) return;
+      pushHistory();
+      slot.visible = slot.visible === false;
+      notify("full");
+    });
+  });
 
   dom.slotListEl.querySelectorAll<HTMLElement>("[data-slot-id]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -295,6 +329,14 @@ export function renderInspector(): void {
             <input type="number" step="1" id="slotZInput" value="${Math.round(zOrderNow)}" />
           </label>
         </div>
+        <div class="row-2">
+          <label class="field-label">メッシュ分割 Cols (2-32)
+            <input type="number" min="2" max="32" id="meshColsInput" value="${meshCols}" />
+          </label>
+          <label class="field-label">メッシュ分割 Rows (2-32)
+            <input type="number" min="2" max="32" id="meshRowsInput" value="${meshRows}" />
+          </label>
+        </div>
         <div class="row-3">
           <label class="field-label">頂点 Col (0-${meshCols - 1})
             <input type="number" min="0" max="${meshCols - 1}" id="meshColInput" value="${state.selectedMeshVertex.c}" />
@@ -303,7 +345,7 @@ export function renderInspector(): void {
             <input type="number" min="0" max="${meshRows - 1}" id="meshRowInput" value="${state.selectedMeshVertex.r}" />
           </label>
           <label class="field-label">表示
-            <button id="toggleSlotVisBtn">${slot.visible !== false ? "表示中" : "非表示"}</button>
+            <button type="button" id="toggleSlotVisBtn" class="vis-toggle-btn ${slot.visible !== false ? "" : "is-hidden"}">${renderEyeSvg(slot.visible !== false)}<span>${slot.visible !== false ? "表示中" : "非表示"}</span></button>
           </label>
         </div>
         <div class="row-2">
@@ -338,7 +380,8 @@ export function renderInspector(): void {
         .map((b, idx) => {
           const k = getBoxKeyAtFrame(b.keys, state.frame);
           const payloadStr = b.payload ? JSON.stringify(b.payload) : "{}";
-          return `<div class="box-card" data-box-idx="${idx}">
+          const isSelected = b.id === state.selectedBoxId;
+          return `<div class="box-card${isSelected ? " selected" : ""}" data-box-idx="${idx}">
             <div class="card-head">
               <span><b>${escapeHtml(b.id)}</b> <span class="badge">${escapeHtml(b.type)}</span></span>
               <span class="header-group" style="gap:6px">
@@ -394,11 +437,13 @@ export function renderInspector(): void {
 
   if (bone) {
     body.querySelector<HTMLInputElement>("#boneRoleInput")?.addEventListener("change", (e) => {
+      pushHistory();
       bone.role = (e.target as HTMLInputElement).value.trim() || "custom";
       notify("full");
     });
 
     body.querySelector<HTMLSelectElement>("#boneParentSelect")?.addEventListener("change", (e) => {
+      pushHistory();
       const val = (e.target as HTMLSelectElement).value;
       bone.parentId = val || null;
       notify("full");
@@ -412,11 +457,13 @@ export function renderInspector(): void {
       const sy = Number(body.querySelector<HTMLInputElement>("#keySyInput")?.value ?? 1);
       const ease = (body.querySelector<HTMLSelectElement>("#keyEaseSelect")?.value ?? "linear") as EaseType;
 
+      pushHistory();
       upsertBoneKeyAtFrame(anim, bone.id, state.frame, { x, y, rot, sx, sy, ease });
       notify("full");
     });
 
     body.querySelector<HTMLButtonElement>("#delBoneBtn")?.addEventListener("click", () => {
+      pushHistory();
       ch.bones = ch.bones.filter((x) => x.id !== bone.id);
       for (const b of ch.bones) {
         if (b.parentId === bone.id) {
@@ -430,25 +477,41 @@ export function renderInspector(): void {
 
   if (slot) {
     body.querySelector<HTMLSelectElement>("#slotBoneSelect")?.addEventListener("change", (e) => {
+      pushHistory();
       slot.boneId = (e.target as HTMLSelectElement).value;
       notify("full");
     });
 
     body.querySelector<HTMLInputElement>("#slotZInput")?.addEventListener("change", (e) => {
+      pushHistory();
       slot.zOrder = Number((e.target as HTMLInputElement).value);
       notify("full");
     });
 
     body.querySelector<HTMLButtonElement>("#applySlotOrderKeyBtn")?.addEventListener("click", () => {
       const z = Number(body.querySelector<HTMLInputElement>("#slotZInput")?.value ?? slot.zOrder);
+      pushHistory();
       upsertSlotOrderKeyAtFrame(anim, slot.id, state.frame, z, "stepped", false);
       notify("full");
     });
 
     body.querySelector<HTMLButtonElement>("#toggleSlotVisBtn")?.addEventListener("click", () => {
+      pushHistory();
       slot.visible = slot.visible === false;
       notify("full");
     });
+
+    const handleGridResize = () => {
+      const nextCols = Number(
+        body.querySelector<HTMLInputElement>("#meshColsInput")?.value ?? meshCols,
+      );
+      const nextRows = Number(
+        body.querySelector<HTMLInputElement>("#meshRowsInput")?.value ?? meshRows,
+      );
+      resizePartMeshGrid(slot.partId, nextCols, nextRows);
+    };
+    body.querySelector<HTMLInputElement>("#meshColsInput")?.addEventListener("change", handleGridResize);
+    body.querySelector<HTMLInputElement>("#meshRowsInput")?.addEventListener("change", handleGridResize);
 
     body.querySelector<HTMLInputElement>("#meshColInput")?.addEventListener("change", (e) => {
       const val = Number((e.target as HTMLInputElement).value);
@@ -465,6 +528,7 @@ export function renderInspector(): void {
     body.querySelector<HTMLButtonElement>("#applyMeshKeyBtn")?.addEventListener("click", () => {
       const dx = Number(body.querySelector<HTMLInputElement>("#meshDxInput")?.value ?? 0);
       const dy = Number(body.querySelector<HTMLInputElement>("#meshDyInput")?.value ?? 0);
+      pushHistory();
       upsertMeshVertexAtFrame(
         anim,
         slot.id,
@@ -480,6 +544,7 @@ export function renderInspector(): void {
     });
 
     body.querySelector<HTMLButtonElement>("#delSlotBtn")?.addEventListener("click", () => {
+      pushHistory();
       ch.slots = ch.slots.filter((x) => x.id !== slot.id);
       state.selectedSlotId = ch.slots[0]?.id ?? null;
       notify("full");
@@ -487,29 +552,56 @@ export function renderInspector(): void {
   }
 
   body.querySelector<HTMLButtonElement>("#addHitboxBtn")?.addEventListener("click", () => {
+    pushHistory();
     anim.boxes = anim.boxes ?? [];
-    anim.boxes.push({
+    const newBox: CollisionBoxTrack = {
       id: `hit_${anim.boxes.length + 1}`,
       type: "hitbox",
       boneId: bone?.id ?? ch.bones[0]?.id ?? "root",
       payload: { damage: 20, knockbackX: 200, knockbackY: 80, hitstopFrames: 3 },
       keys: [{ frame: state.frame, active: true, x: 20, y: 30, w: 50, h: 50 }],
-    });
+    };
+    anim.boxes.push(newBox);
+    state.selectedBoxId = newBox.id;
     notify("full");
   });
 
   body.querySelector<HTMLButtonElement>("#addHurtboxBtn")?.addEventListener("click", () => {
+    pushHistory();
     anim.boxes = anim.boxes ?? [];
-    anim.boxes.push({
+    const newBox: CollisionBoxTrack = {
       id: `hurt_${anim.boxes.length + 1}`,
       type: "hurtbox",
       boneId: bone?.id ?? ch.bones[0]?.id ?? "root",
       keys: [{ frame: state.frame, active: true, x: 0, y: 20, w: 60, h: 80 }],
-    });
+    };
+    anim.boxes.push(newBox);
+    state.selectedBoxId = newBox.id;
     notify("full");
   });
 
+  body.querySelectorAll<HTMLElement>(".box-card").forEach((card) => {
+    card.addEventListener("click", (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".del-box-btn")) return;
+      const idx = Number(card.dataset.boxIdx);
+      const box = anim.boxes?.[idx];
+      if (!box) return;
+      if (state.selectedBoxId === box.id) return;
+      state.selectedBoxId = box.id;
+      if (target?.closest("input, select, textarea, button, label")) {
+        body.querySelectorAll<HTMLElement>(".box-card").forEach((c) => {
+          c.classList.toggle("selected", c === card);
+        });
+        notify("viewport");
+      } else {
+        notify("full");
+      }
+    });
+  });
+
   body.querySelector<HTMLButtonElement>("#addEventBtn")?.addEventListener("click", () => {
+    pushHistory();
     anim.events = anim.events ?? [];
     anim.events.push({
       frame: state.frame,
@@ -523,6 +615,7 @@ export function renderInspector(): void {
     el.addEventListener("change", () => {
       const box = anim.boxes?.[Number(el.dataset.boxIdx)];
       if (!box) return;
+      pushHistory();
       upsertBoxKeyAtFrame(box, state.frame, { active: el.checked });
       notify("full");
     });
@@ -532,6 +625,7 @@ export function renderInspector(): void {
     el.addEventListener("change", () => {
       const box = anim.boxes?.[Number(el.dataset.boxIdx)];
       if (!box) return;
+      pushHistory();
       box.boneId = el.value;
       notify("full");
     });
@@ -544,6 +638,7 @@ export function renderInspector(): void {
       try {
         const parsed = JSON.parse(el.value || "{}") as Record<string, unknown>;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          pushHistory();
           box.payload = parsed;
         }
       } catch {
@@ -565,6 +660,7 @@ export function renderInspector(): void {
       const h = Math.max(1, Number(card.querySelector<HTMLInputElement>(".box-h")?.value ?? 40));
       const active =
         card.querySelector<HTMLInputElement>(".box-active-chk")?.checked ?? true;
+      pushHistory();
       upsertBoxKeyAtFrame(box, state.frame, { active, x, y, w, h });
       notify("full");
     });
@@ -573,7 +669,12 @@ export function renderInspector(): void {
   body.querySelectorAll<HTMLButtonElement>(".del-box-btn").forEach((el) => {
     el.addEventListener("click", () => {
       const idx = Number(el.dataset.boxIdx);
-      anim.boxes?.splice(idx, 1);
+      if (!anim.boxes || idx < 0 || idx >= anim.boxes.length) return;
+      pushHistory();
+      const [removed] = anim.boxes.splice(idx, 1);
+      if (removed && state.selectedBoxId === removed.id) {
+        state.selectedBoxId = null;
+      }
       notify("full");
     });
   });
@@ -584,6 +685,7 @@ export function renderInspector(): void {
       const ev = anim.events?.[idx];
       const card = el.closest<HTMLElement>("[data-ev-idx]");
       if (!ev || !card) return;
+      pushHistory();
       ev.frame = Math.max(
         0,
         Math.round(Number(card.querySelector<HTMLInputElement>(".ev-frame")?.value ?? 0)),
@@ -607,7 +709,9 @@ export function renderInspector(): void {
   body.querySelectorAll<HTMLButtonElement>(".del-ev-btn").forEach((el) => {
     el.addEventListener("click", () => {
       const idx = Number(el.dataset.evIdx);
-      anim.events?.splice(idx, 1);
+      if (!anim.events || idx < 0 || idx >= anim.events.length) return;
+      pushHistory();
+      anim.events.splice(idx, 1);
       notify("full");
     });
   });
@@ -615,4 +719,16 @@ export function renderInspector(): void {
 
 export function initInspector(elements: InspectorDom): void {
   dom = elements;
+
+  dom.showAllSlotsBtn.addEventListener("click", () => {
+    const ch = getChar();
+    if (!ch.slots.some((s) => s.visible === false)) return;
+    pushHistory();
+    for (const s of ch.slots) {
+      if (s.visible === false) {
+        s.visible = true;
+      }
+    }
+    notify("full");
+  });
 }

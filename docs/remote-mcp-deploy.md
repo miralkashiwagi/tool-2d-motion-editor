@@ -121,6 +121,18 @@ claude mcp add --transport http motion-editor https://YOUR_WORKER_URL/mcp \
 
 ## 4. 推奨ワークフローとプロンプト例
 
+### 4.1 ゲーム → ツールへ反映（Claude から新規キャラ／リグを直接登録）
+
+ゲームのキャラクター定義やボーン構成をもとに、Claude から `upsert_character` を呼び出して新規キャラクター＆リグを登録し、続けて初期モーションを作成できます（既存キャラ更新時に `animations` を省略すると、サーバー上の既存アニメーションは保持されます）。
+
+```text
+ゲームの `src/entities/sky_wyvern.ts` の部位・ボーン構成をもとに、
+Remote MCP (motion-editor) の `upsert_character` でキャラクター `sky_wyvern` を登録し、
+`upsert_bone_keyframes` と `set_attack_window` で `dive_attack` の初期モーションを作成してください。
+```
+
+### 4.2 ツール → ゲームへ反映（差分確認・コード更新）
+
 1. **AI が初期モーションを生成**（`create_snapshot(source="ai")` → `upsert_bone_keyframes` / `set_attack_window` 等）
 2. **人間が Web UI で微調整**（タイムライン・ボーン・ヒットボックスを調整）
 3. **Web UI ヘッダーの「AI用スナップショット」をクリック**し、変更メモ（例: `攻撃発生を2F早めた・ヒットボックス拡大`）を入力して保存
@@ -131,3 +143,5 @@ Remote MCP (motion-editor) でキャラクター `sky_wyvern` / アニメーシ�
 `get_motion_diff` で私がエディタで調整した差分とメモを確認し、
 `get_export_payload` の最新データ（`keshin-action-2d-v1`）を使ってゲームの実装コードを修正してください。
 ```
+
+> **削除操作について（ツール側のみ削除）**: Web UI ヘッダーのキャラ／アニメ横にある「削除」ボタンは、ツール側（Cloudflare D1 / R2 およびブラウザの `localStorage`）のデータのみを削除します。ゲームリポジトリ側のファイルには一切影響しません（MCP ツールには削除コマンドを公開していません）。

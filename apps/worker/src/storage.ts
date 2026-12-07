@@ -580,6 +580,166 @@ export async function restoreRevision(
   };
 }
 
+async function deleteR2Keys(env: Env, keys: Iterable<string>): Promise<string[]> {
+  const unique = Array.from(new Set(keys)).filter((k) => Boolean(k));
+  if (unique.length === 0 || typeof env.BUCKET.delete !== "function") {
+    return [];
+  }
+  for (const key of unique) {
+    await env.BUCKET.delete(key);
+  }
+  return unique;
+}
+
+export async function deleteAnimation(
+  env: Env,
+  characterId: string,
+  animName: string,
+): Promise<{
+  deleted: boolean;
+  deletedR2Keys: string[];
+  deletedRevisions: number;
+}> {
+  const animRow = await env.DB.prepare(
+    "SELECT r2_key FROM animations WHERE character_id = ? AND name = ?",
+  )
+    .bind(characterId, animName)
+    .first<Pick<AnimationRow, "r2_key">>();
+
+  const revRes = await env.DB.prepare(
+    "SELECT r2_snapshot_key FROM revisions WHERE character_id = ? AND animation_name = ?",
+  )
+    .bind(characterId, animName)
+    .all<Pick<RevisionRow, "r2_snapshot_key">>();
+
+  const revRows = revRes.results ?? [];
+  if (!animRow && revRows.length === 0) {
+    return {
+      deleted: false,
+      deletedR2Keys: [],
+      deletedRevisions: 0,
+    };
+  }
+
+  const keysToDelete: string[] = [];
+  if (animRow?.r2_key) {
+    keysToDelete.push(animRow.r2_key);
+  }
+  for (const rev of revRows) {
+    if (rev.r2_snapshot_key) {
+      keysToDelete.push(rev.r2_snapshot_key);
+    }
+  }
+
+  const deletedR2Keys = await deleteR2Keys(env, keysToDelete);
+
+  await env.DB.prepare(
+    "DELETE FROM revisions WHERE character_id = ? AND animation_name = ?",
+  )
+    .bind(characterId, animName)
+    .run();
+
+  await env.DB.prepare(
+    "DELETE FROM animations WHERE character_id = ? AND name = ?",
+  )
+    .bind(characterId, animName)
+    .run();
+
+  await env.DB.prepare("UPDATE characters SET updated_at = ? WHERE id = ?")
+    .bind(new Date().toISOString(), characterId)
+    .run();
+
+  return {
+    deleted: true,
+    deletedR2Keys,
+    deletedRevisions: revRows.length,
+  };
+}
+
+export async function deleteCharacter(
+  env: Env,
+  characterId: string,
+): Promise<{
+  deleted: boolean;
+  deletedR2Keys: string[];
+  deletedAnimations: number;
+  deletedRevisions: number;
+}> {
+  const charRow = await env.DB.prepare(
+    "SELECT id, rig_json FROM characters WHERE id = ?",
+  )
+    .bind(characterId)
+    .first<Pick<CharacterRow, "id" | "rig_json">>();
+
+  if (!charRow) {
+    return {
+      deleted: false,
+      deletedR2Keys: [],
+      deletedAnimations: 0,
+      deletedRevisions: 0,
+    };
+  }
+
+  const keysToDelete: string[] = [];
+  try {
+    const parsedRig = JSON.parse(charRow.rig_json) as {
+      parts?: Record<string, { r2Key?: string }>;
+    };
+    for (const part of Object.values(parsedRig.parts ?? {})) {
+      if (part?.r2Key) {
+        keysToDelete.push(part.r2Key);
+      }
+    }
+  } catch {
+    // Ignore malformed rig_json during cleanup.
+  }
+
+  const animRes = await env.DB.prepare(
+    "SELECT r2_key FROM animations WHERE character_id = ?",
+  )
+    .bind(characterId)
+    .all<Pick<AnimationRow, "r2_key">>();
+  const animRows = animRes.results ?? [];
+  for (const anim of animRows) {
+    if (anim.r2_key) {
+      keysToDelete.push(anim.r2_key);
+    }
+  }
+
+  const revRes = await env.DB.prepare(
+    "SELECT r2_snapshot_key FROM revisions WHERE character_id = ?",
+  )
+    .bind(characterId)
+    .all<Pick<RevisionRow, "r2_snapshot_key">>();
+  const revRows = revRes.results ?? [];
+  for (const rev of revRows) {
+    if (rev.r2_snapshot_key) {
+      keysToDelete.push(rev.r2_snapshot_key);
+    }
+  }
+
+  const deletedR2Keys = await deleteR2Keys(env, keysToDelete);
+
+  await env.DB.prepare("DELETE FROM revisions WHERE character_id = ?")
+    .bind(characterId)
+    .run();
+
+  await env.DB.prepare("DELETE FROM animations WHERE character_id = ?")
+    .bind(characterId)
+    .run();
+
+  await env.DB.prepare("DELETE FROM characters WHERE id = ?")
+    .bind(characterId)
+    .run();
+
+  return {
+    deleted: true,
+    deletedR2Keys,
+    deletedAnimations: animRows.length,
+    deletedRevisions: revRows.length,
+  };
+}
+
 export async function putAsset(
   env: Env,
   key: string,

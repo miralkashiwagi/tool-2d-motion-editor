@@ -8,12 +8,17 @@ import {
   upsertMeshKeyframeOffsets,
   type AnimationSpec,
   type BoneKeyframe,
+  type BoneSpec,
   type BoxKeyframe,
+  type CharacterSpec,
   type CollisionBoxTrack,
   type EaseType,
+  type FacingDirection,
   type MeshVertexOffset,
   type MotionEvent,
+  type PartSpec,
   type PhaseRange,
+  type SlotSpec,
 } from "@motion-editor/shared";
 import {
   createSnapshot,
@@ -23,6 +28,7 @@ import {
   listCharacters,
   listRevisions,
   putAnimation,
+  upsertCharacter,
   type Env,
 } from "./storage";
 
@@ -47,6 +53,105 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upsert_character",
+    description:
+      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. When updating an existing character, omitting animations preserves existing animations stored on the server.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Unique character ID" },
+        name: { type: "string", description: "Display character name" },
+        projectId: { type: "string", description: "Optional project ID" },
+        archetypeHint: {
+          type: "string",
+          description: "Optional archetype hint (e.g. dragon_wyvern, bipedal_warrior)",
+        },
+        notes: { type: "string", description: "Optional character/rig notes" },
+        fps: { type: "number", description: "Frames per second (default 60)" },
+        facing: {
+          type: "string",
+          enum: ["left", "right"],
+          description: "Default facing direction (default right)",
+        },
+        bones: {
+          type: "array",
+          description: "Array of BoneSpec objects defining the skeleton hierarchy",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              role: { type: "string" },
+              parentId: { type: ["string", "null"] },
+              length: { type: "number" },
+              notes: { type: "string" },
+              bindPose: {
+                type: "object",
+                properties: {
+                  x: { type: "number" },
+                  y: { type: "number" },
+                  rot: { type: "number" },
+                  sx: { type: "number" },
+                  sy: { type: "number" },
+                },
+                additionalProperties: false,
+              },
+            },
+            required: ["id"],
+            additionalProperties: false,
+          },
+        },
+        slots: {
+          type: "array",
+          description: "Optional array of SlotSpec objects (default [])",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              boneId: { type: "string" },
+              partId: { type: "string" },
+              zOrder: { type: "number" },
+              visible: { type: "boolean" },
+              tags: { type: "array", items: { type: "string" } },
+            },
+            required: ["id", "boneId", "partId"],
+            additionalProperties: false,
+          },
+        },
+        parts: {
+          type: "object",
+          description: "Optional object map of PartSpec by partId (default {})",
+          additionalProperties: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              name: { type: "string" },
+              file: { type: "string" },
+              src: { type: "string" },
+              r2Key: { type: "string" },
+              kind: { type: "string" },
+              w: { type: "number" },
+              h: { type: "number" },
+              color: { type: "string" },
+              pivotX: { type: "number" },
+              pivotY: { type: "number" },
+              meshCols: { type: "number" },
+              meshRows: { type: "number" },
+            },
+            additionalProperties: false,
+          },
+        },
+        animations: {
+          type: "object",
+          description:
+            "Optional object map of AnimationSpec. If omitted on update, existing animations are preserved.",
+          additionalProperties: { type: "object" },
+        },
+      },
+      required: ["id", "name", "bones"],
       additionalProperties: false,
     },
   },
@@ -368,6 +473,205 @@ async function handleListCharacters(env: Env): Promise<McpToolResult> {
   return toolSuccess(
     `Listed ${characters.length} character(s): ${names}.`,
     { characters },
+  );
+}
+
+async function handleUpsertCharacter(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const id = typeof args.id === "string" ? args.id.trim() : "";
+  const name = typeof args.name === "string" ? args.name.trim() : "";
+  if (!id || !name) {
+    return toolError("id and name must be non-empty strings.");
+  }
+  if (!Array.isArray(args.bones)) {
+    return toolError("bones must be an array.");
+  }
+
+  const bones: BoneSpec[] = [];
+  for (const rawBone of args.bones) {
+    if (!rawBone || typeof rawBone !== "object" || Array.isArray(rawBone)) {
+      return toolError("Each item in bones must be an object.");
+    }
+    const b = rawBone as Record<string, unknown>;
+    const boneId = typeof b.id === "string" ? b.id.trim() : "";
+    if (!boneId) {
+      return toolError("Each bone must include a non-empty string id.");
+    }
+    const rawPose =
+      b.bindPose && typeof b.bindPose === "object" && !Array.isArray(b.bindPose)
+        ? (b.bindPose as Record<string, unknown>)
+        : {};
+    bones.push({
+      id: boneId,
+      role: typeof b.role === "string" && b.role.trim() ? b.role.trim() : "limb",
+      parentId:
+        typeof b.parentId === "string" && b.parentId.trim()
+          ? b.parentId.trim()
+          : null,
+      length:
+        typeof b.length === "number" && Number.isFinite(b.length) ? b.length : 0,
+      ...(typeof b.notes === "string" && b.notes ? { notes: b.notes } : {}),
+      bindPose: {
+        x:
+          typeof rawPose.x === "number" && Number.isFinite(rawPose.x)
+            ? rawPose.x
+            : DEFAULT_TRANSFORM.x,
+        y:
+          typeof rawPose.y === "number" && Number.isFinite(rawPose.y)
+            ? rawPose.y
+            : DEFAULT_TRANSFORM.y,
+        rot:
+          typeof rawPose.rot === "number" && Number.isFinite(rawPose.rot)
+            ? rawPose.rot
+            : DEFAULT_TRANSFORM.rot,
+        sx:
+          typeof rawPose.sx === "number" && Number.isFinite(rawPose.sx)
+            ? rawPose.sx
+            : DEFAULT_TRANSFORM.sx,
+        sy:
+          typeof rawPose.sy === "number" && Number.isFinite(rawPose.sy)
+            ? rawPose.sy
+            : DEFAULT_TRANSFORM.sy,
+      },
+    });
+  }
+
+  const slots: SlotSpec[] = [];
+  if (args.slots !== undefined) {
+    if (!Array.isArray(args.slots)) {
+      return toolError("slots must be an array when provided.");
+    }
+    for (const rawSlot of args.slots) {
+      if (!rawSlot || typeof rawSlot !== "object" || Array.isArray(rawSlot)) {
+        return toolError("Each item in slots must be an object.");
+      }
+      const s = rawSlot as Record<string, unknown>;
+      const slotId = typeof s.id === "string" ? s.id.trim() : "";
+      const boneId = typeof s.boneId === "string" ? s.boneId.trim() : "";
+      const partId = typeof s.partId === "string" ? s.partId.trim() : "";
+      if (!slotId || !boneId || !partId) {
+        return toolError(
+          "Each slot must include non-empty id, boneId, and partId.",
+        );
+      }
+      slots.push({
+        id: slotId,
+        boneId,
+        partId,
+        zOrder:
+          typeof s.zOrder === "number" && Number.isFinite(s.zOrder)
+            ? s.zOrder
+            : 0,
+        visible: typeof s.visible === "boolean" ? s.visible : true,
+        ...(Array.isArray(s.tags)
+          ? { tags: s.tags.filter((t): t is string => typeof t === "string") }
+          : {}),
+      });
+    }
+  }
+
+  const parts: Record<string, PartSpec> = {};
+  if (args.parts !== undefined) {
+    if (
+      !args.parts ||
+      typeof args.parts !== "object" ||
+      Array.isArray(args.parts)
+    ) {
+      return toolError("parts must be an object map when provided.");
+    }
+    for (const [key, rawPart] of Object.entries(
+      args.parts as Record<string, unknown>,
+    )) {
+      if (!rawPart || typeof rawPart !== "object" || Array.isArray(rawPart)) {
+        return toolError(`Part "${key}" must be an object.`);
+      }
+      const p = rawPart as Record<string, unknown>;
+      const partId =
+        typeof p.id === "string" && p.id.trim() ? p.id.trim() : key;
+      parts[key] = {
+        id: partId,
+        name:
+          typeof p.name === "string" && p.name.trim() ? p.name.trim() : partId,
+        ...(typeof p.file === "string" ? { file: p.file } : {}),
+        ...(typeof p.src === "string" ? { src: p.src } : {}),
+        ...(typeof p.r2Key === "string" ? { r2Key: p.r2Key } : {}),
+        ...(typeof p.kind === "string" ? { kind: p.kind } : {}),
+        w: typeof p.w === "number" && Number.isFinite(p.w) ? p.w : 64,
+        h: typeof p.h === "number" && Number.isFinite(p.h) ? p.h : 64,
+        ...(typeof p.color === "string" ? { color: p.color } : {}),
+        pivotX:
+          typeof p.pivotX === "number" && Number.isFinite(p.pivotX)
+            ? p.pivotX
+            : 0.5,
+        pivotY:
+          typeof p.pivotY === "number" && Number.isFinite(p.pivotY)
+            ? p.pivotY
+            : 0.5,
+        meshCols:
+          typeof p.meshCols === "number" && Number.isFinite(p.meshCols)
+            ? p.meshCols
+            : 4,
+        meshRows:
+          typeof p.meshRows === "number" && Number.isFinite(p.meshRows)
+            ? p.meshRows
+            : 4,
+      };
+    }
+  }
+
+  let animations: Record<string, AnimationSpec> = {};
+  if (args.animations !== undefined) {
+    if (
+      !args.animations ||
+      typeof args.animations !== "object" ||
+      Array.isArray(args.animations)
+    ) {
+      return toolError("animations must be an object map when provided.");
+    }
+    animations = args.animations as Record<string, AnimationSpec>;
+  }
+
+  const facing: FacingDirection = args.facing === "left" ? "left" : "right";
+  const fps =
+    typeof args.fps === "number" && Number.isFinite(args.fps) && args.fps > 0
+      ? args.fps
+      : 60;
+
+  const spec: CharacterSpec = {
+    id,
+    name,
+    ...(typeof args.projectId === "string" && args.projectId.trim()
+      ? { projectId: args.projectId.trim() }
+      : {}),
+    ...(typeof args.archetypeHint === "string" && args.archetypeHint.trim()
+      ? { archetypeHint: args.archetypeHint.trim() }
+      : {}),
+    ...(typeof args.notes === "string" ? { notes: args.notes } : {}),
+    fps,
+    facing,
+    bones,
+    slots,
+    parts,
+    animations,
+  };
+
+  const saved = await upsertCharacter(env, spec);
+  const animationNames = Object.keys(saved.animations ?? {});
+  const partCount = Object.keys(saved.parts ?? {}).length;
+
+  return toolSuccess(
+    `Upserted character "${saved.name}" (${saved.id}): ${saved.bones.length} bone(s), ${saved.slots.length} slot(s), ${partCount} part(s), ${animationNames.length} animation(s).`,
+    {
+      characterId: saved.id,
+      name: saved.name,
+      projectId: saved.projectId,
+      boneCount: saved.bones.length,
+      slotCount: saved.slots.length,
+      partCount,
+      animationNames,
+    },
   );
 }
 
@@ -1031,6 +1335,8 @@ async function dispatchToolCall(
   switch (name) {
     case "list_characters":
       return handleListCharacters(env);
+    case "upsert_character":
+      return handleUpsertCharacter(env, args);
     case "get_character_rig":
       return handleGetCharacterRig(env, args);
     case "get_animation":

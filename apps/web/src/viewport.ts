@@ -3,6 +3,7 @@ import {
   evalBoxesAtFrame,
   getSortedSlotsAtFrame,
   sampleMeshTrack,
+  type ActiveBoxEvaluation,
   type AnimationSpec,
   type BoneSpec,
   type CharacterSpec,
@@ -12,15 +13,30 @@ import {
   type WorldBoneTransform,
 } from "@motion-editor/shared";
 import {
+  computeBoxDragResult,
+  getBoxScreenRect,
+  getCursorForBoxHandle,
+  hitTestBoxHandle,
+  isPointInRect,
+  type BoxHandle,
+  type BoxTransformParams,
+  type ScreenRect,
+} from "./box-gizmo";
+import {
+  captureHistorySnapshot,
   getAnim,
   getChar,
   getPartImage,
   getState,
   isBoneAiEdited,
   notify,
+  pushHistory,
+  saveToLocalStorage,
   setPausedAtFrame,
   upsertBoneKeyAtFrame,
+  upsertBoxKeyAtFrame,
   upsertMeshVertexAtFrame,
+  type HistorySnapshot,
 } from "./store";
 
 interface Point2D {
@@ -54,6 +70,8 @@ type DragState =
       slotId: string;
       c: number;
       r: number;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
     }
   | {
       type: "bone";
@@ -61,6 +79,19 @@ type DragState =
       jx: number;
       jy: number;
       dir: 1 | -1;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
+    }
+  | {
+      type: "box";
+      boxId: string;
+      handle: BoxHandle;
+      startSx: number;
+      startSy: number;
+      startBox: { x: number; y: number; w: number; h: number };
+      params: BoxTransformParams;
+      beforeSnapshot: HistorySnapshot;
+      mutated: boolean;
     }
   | {
       type: "pan";
@@ -409,6 +440,7 @@ function renderCharacterPose(
   }
 
   if (state.showBoxes) {
+    const isBoxMode = state.toolMode === "box";
     for (const box of evalBoxesAtFrame(anim, frame)) {
       const wb = world.get(box.boneId) ?? world.get("root");
       if (!wb) continue;
@@ -418,17 +450,64 @@ function renderCharacterPose(
       );
       const bw = (box.current.w ?? 40) * Math.abs(wb.sx || 1);
       const bh = (box.current.h ?? 40) * Math.abs(wb.sy || 1);
+      const isSelected = isBoxMode && box.id === state.selectedBoxId;
+      const baseColor = box.type === "hitbox" ? "#f87171" : "#34d399";
+
       c2d.save();
       c2d.translate(p.x, p.y);
       c2d.fillStyle =
         box.type === "hitbox"
           ? "rgba(248, 113, 113, 0.28)"
           : "rgba(52, 211, 153, 0.22)";
-      c2d.strokeStyle = box.type === "hitbox" ? "#f87171" : "#34d399";
-      c2d.lineWidth = 1.5;
+      c2d.strokeStyle = isSelected ? "#fbbf24" : baseColor;
+      c2d.lineWidth = isSelected
+        ? 2.2 / state.zoom
+        : isBoxMode
+          ? 1.8 / state.zoom
+          : 1.5;
       c2d.fillRect(-bw / 2, -bh / 2, bw, bh);
       c2d.strokeRect(-bw / 2, -bh / 2, bw, bh);
-      c2d.fillStyle = box.type === "hitbox" ? "#fecaca" : "#a7f3d0";
+
+      if (isSelected) {
+        const hs = 7 / state.zoom;
+        const handleCoords: Array<[number, number]> = [
+          [-bw / 2, -bh / 2],
+          [0, -bh / 2],
+          [bw / 2, -bh / 2],
+          [bw / 2, 0],
+          [bw / 2, bh / 2],
+          [0, bh / 2],
+          [-bw / 2, bh / 2],
+          [-bw / 2, 0],
+        ];
+        c2d.fillStyle = "#fbbf24";
+        c2d.strokeStyle = "#0b0f17";
+        c2d.lineWidth = 1.5 / state.zoom;
+        for (const [hx, hy] of handleCoords) {
+          c2d.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
+          c2d.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
+        }
+      } else if (isBoxMode) {
+        const dotR = 2.2 / state.zoom;
+        const corners: Array<[number, number]> = [
+          [-bw / 2, -bh / 2],
+          [bw / 2, -bh / 2],
+          [bw / 2, bh / 2],
+          [-bw / 2, bh / 2],
+        ];
+        c2d.fillStyle = baseColor;
+        for (const [cx, cy] of corners) {
+          c2d.beginPath();
+          c2d.arc(cx, cy, dotR, 0, Math.PI * 2);
+          c2d.fill();
+        }
+      }
+
+      c2d.fillStyle = isSelected
+        ? "#fef08a"
+        : box.type === "hitbox"
+          ? "#fecaca"
+          : "#a7f3d0";
       c2d.font = "10px ui-monospace, monospace";
       c2d.fillText(box.id, -bw / 2 + 3, -bh / 2 - 4);
       c2d.restore();
@@ -549,6 +628,99 @@ function normalizeDeg(deg: number): number {
   return ((deg + 540) % 360) - 180;
 }
 
+interface HitBoxResult {
+  box: ActiveBoxEvaluation;
+  handle: BoxHandle;
+  startBox: { x: number; y: number; w: number; h: number };
+  params: BoxTransformParams;
+}
+
+function findHitBox(
+  ch: CharacterSpec,
+  anim: AnimationSpec,
+  frame: number,
+  origin: Point2D,
+  zoom: number,
+  selectedBoxId: string | null,
+  sx: number,
+  sy: number,
+): HitBoxResult | null {
+  const { world, dir } = computeWorldBones(ch, anim, frame);
+  const activeBoxes = evalBoxesAtFrame(anim, frame);
+  const entries: Array<{
+    box: ActiveBoxEvaluation;
+    startBox: { x: number; y: number; w: number; h: number };
+    params: BoxTransformParams;
+    rect: ScreenRect;
+  }> = [];
+
+  for (const box of activeBoxes) {
+    const wb = world.get(box.boneId) ?? world.get("root");
+    if (!wb) continue;
+    const startBox = {
+      x: box.current.x ?? 0,
+      y: box.current.y ?? 0,
+      w: box.current.w ?? 40,
+      h: box.current.h ?? 40,
+    };
+    const params: BoxTransformParams = {
+      originX: origin.x,
+      originY: origin.y,
+      zoom,
+      dir,
+      wbX: wb.x,
+      wbY: wb.y,
+      wbSx: wb.sx,
+      wbSy: wb.sy,
+    };
+    const rect = getBoxScreenRect(startBox, params);
+    entries.push({ box, startBox, params, rect });
+  }
+
+  if (selectedBoxId) {
+    const selectedEntry = entries.find((entry) => entry.box.id === selectedBoxId);
+    if (selectedEntry) {
+      const handle = hitTestBoxHandle(sx, sy, selectedEntry.rect);
+      if (handle) {
+        return {
+          box: selectedEntry.box,
+          handle,
+          startBox: selectedEntry.startBox,
+          params: selectedEntry.params,
+        };
+      }
+    }
+  }
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.box.id === selectedBoxId) continue;
+    const handle = hitTestBoxHandle(sx, sy, entry.rect);
+    if (handle) {
+      return {
+        box: entry.box,
+        handle,
+        startBox: entry.startBox,
+        params: entry.params,
+      };
+    }
+  }
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (isPointInRect(sx, sy, entry.rect)) {
+      return {
+        box: entry.box,
+        handle: "move",
+        startBox: entry.startBox,
+        params: entry.params,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function initViewport(
   canvas: HTMLCanvasElement,
   hudBadge: HTMLElement | null = null,
@@ -571,7 +743,7 @@ export function initViewport(
     if (state.toolMode === "mesh") {
       const slot =
         ch.slots.find((s) => s.id === state.selectedSlotId) ?? ch.slots[0];
-      if (slot) {
+      if (slot && slot.visible !== false) {
         const hitVert = findHitMeshVertex(ch, anim, state.frame, slot, sx, sy);
         if (hitVert) {
           state.selectedSlotId = slot.id;
@@ -581,6 +753,8 @@ export function initViewport(
             slotId: slot.id,
             c: hitVert.c,
             r: hitVert.r,
+            beforeSnapshot: captureHistorySnapshot(),
+            mutated: false,
           };
           canvas.setPointerCapture(e.pointerId);
           notify("full");
@@ -590,6 +764,37 @@ export function initViewport(
     }
 
     const origin = getOrigin(rect);
+
+    if (state.toolMode === "box" && state.showBoxes) {
+      const hitBox = findHitBox(
+        ch,
+        anim,
+        state.frame,
+        origin,
+        state.zoom,
+        state.selectedBoxId,
+        sx,
+        sy,
+      );
+      if (hitBox) {
+        state.selectedBoxId = hitBox.box.id;
+        dragState = {
+          type: "box",
+          boxId: hitBox.box.id,
+          handle: hitBox.handle,
+          startSx: sx,
+          startSy: sy,
+          startBox: hitBox.startBox,
+          params: hitBox.params,
+          beforeSnapshot: captureHistorySnapshot(),
+          mutated: false,
+        };
+        canvas.setPointerCapture(e.pointerId);
+        notify("full");
+        return;
+      }
+    }
+
     const { world, dir } = computeWorldBones(ch, anim, state.frame);
 
     if (state.toolMode === "bone") {
@@ -599,7 +804,15 @@ export function initViewport(
         const jx = origin.x + selectedWb.x * dir * state.zoom;
         const jy = origin.y - selectedWb.y * state.zoom;
         if (Math.hypot(sx - jx, sy - jy) < 48) {
-          dragState = { type: "bone", bone: selectedBone, jx, jy, dir };
+          dragState = {
+            type: "bone",
+            bone: selectedBone,
+            jx,
+            jy,
+            dir,
+            beforeSnapshot: captureHistorySnapshot(),
+            mutated: false,
+          };
           canvas.setPointerCapture(e.pointerId);
           return;
         }
@@ -625,6 +838,8 @@ export function initViewport(
           jx: closestBone.jx,
           jy: closestBone.jy,
           dir,
+          beforeSnapshot: captureHistorySnapshot(),
+          mutated: false,
         };
         canvas.setPointerCapture(e.pointerId);
         notify("full");
@@ -644,13 +859,32 @@ export function initViewport(
 
   canvas.addEventListener("pointermove", (e: PointerEvent) => {
     const activeDrag = dragState;
-    if (!activeDrag) return;
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const state = getState();
     const ch = getChar();
     const anim = getAnim(ch);
+
+    if (!activeDrag) {
+      if (state.toolMode === "box" && state.showBoxes && anim) {
+        const origin = getOrigin(rect);
+        const hitBox = findHitBox(
+          ch,
+          anim,
+          state.frame,
+          origin,
+          state.zoom,
+          state.selectedBoxId,
+          sx,
+          sy,
+        );
+        canvas.style.cursor = getCursorForBoxHandle(hitBox ? hitBox.handle : null);
+      } else {
+        canvas.style.cursor = "";
+      }
+      return;
+    }
 
     if (activeDrag.type === "mesh") {
       if (!anim) return;
@@ -675,6 +909,7 @@ export function initViewport(
         info.cols,
         info.rows,
       );
+      activeDrag.mutated = true;
       notify("full");
     } else if (activeDrag.type === "bone") {
       if (!anim) return;
@@ -698,6 +933,30 @@ export function initViewport(
         sy: wb?.local.sy ?? activeDrag.bone.bindPose.sy ?? 1,
         ease: wb?.local.ease ?? "cubic-out",
       });
+      activeDrag.mutated = true;
+      notify("full");
+    } else if (activeDrag.type === "box") {
+      if (!anim) return;
+      const dxScreen = sx - activeDrag.startSx;
+      const dyScreen = sy - activeDrag.startSy;
+      if (dxScreen === 0 && dyScreen === 0) return;
+      const box = anim.boxes?.find((b) => b.id === activeDrag.boxId);
+      if (!box) return;
+      const next = computeBoxDragResult(
+        activeDrag.handle,
+        activeDrag.startBox,
+        dxScreen,
+        dyScreen,
+        activeDrag.params,
+      );
+      upsertBoxKeyAtFrame(box, state.frame, {
+        active: true,
+        x: next.x,
+        y: next.y,
+        w: next.w,
+        h: next.h,
+      });
+      activeDrag.mutated = true;
       notify("full");
     } else if (activeDrag.type === "pan") {
       state.pan.x = activeDrag.panX + (e.clientX - activeDrag.clientX);
@@ -710,10 +969,26 @@ export function initViewport(
     if (dragState && canvas.hasPointerCapture(e.pointerId)) {
       canvas.releasePointerCapture(e.pointerId);
     }
+    if (
+      dragState &&
+      (dragState.type === "mesh" ||
+        dragState.type === "bone" ||
+        dragState.type === "box") &&
+      dragState.mutated
+    ) {
+      pushHistory(dragState.beforeSnapshot);
+      saveToLocalStorage();
+      notify("full");
+    }
     dragState = null;
   };
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("pointerleave", () => {
+    if (!dragState) {
+      canvas.style.cursor = "";
+    }
+  });
 
   canvas.addEventListener(
     "wheel",

@@ -255,6 +255,87 @@ function createMockD1(): D1Database {
         : [];
     }
 
+    if (norm === "SELECT id, rig_json FROM characters WHERE id = ?") {
+      const hit = characters.get(String(params[0]));
+      return hit ? [{ id: hit.id, rig_json: hit.rig_json }] : [];
+    }
+
+    if (norm === "SELECT r2_key FROM animations WHERE character_id = ?") {
+      const charId = String(params[0]);
+      return [...animations.values()]
+        .filter((a) => a.character_id === charId)
+        .map((a) => ({ r2_key: a.r2_key }));
+    }
+
+    if (
+      norm ===
+      "SELECT r2_snapshot_key FROM revisions WHERE character_id = ? AND animation_name = ?"
+    ) {
+      const [character_id, animation_name] = params as [string, string];
+      return [...revisions.values()]
+        .filter(
+          (r) =>
+            r.character_id === character_id &&
+            r.animation_name === animation_name,
+        )
+        .map((r) => ({ r2_snapshot_key: r.r2_snapshot_key }));
+    }
+
+    if (norm === "SELECT r2_snapshot_key FROM revisions WHERE character_id = ?") {
+      const charId = String(params[0]);
+      return [...revisions.values()]
+        .filter((r) => r.character_id === charId)
+        .map((r) => ({ r2_snapshot_key: r.r2_snapshot_key }));
+    }
+
+    if (
+      norm ===
+      "DELETE FROM revisions WHERE character_id = ? AND animation_name = ?"
+    ) {
+      const [character_id, animation_name] = params as [string, string];
+      for (const [key, rev] of revisions.entries()) {
+        if (
+          rev.character_id === character_id &&
+          rev.animation_name === animation_name
+        ) {
+          revisions.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (norm === "DELETE FROM revisions WHERE character_id = ?") {
+      const charId = String(params[0]);
+      for (const [key, rev] of revisions.entries()) {
+        if (rev.character_id === charId) {
+          revisions.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (
+      norm === "DELETE FROM animations WHERE character_id = ? AND name = ?"
+    ) {
+      animations.delete(`${String(params[0])}\0${String(params[1])}`);
+      return [];
+    }
+
+    if (norm === "DELETE FROM animations WHERE character_id = ?") {
+      const charId = String(params[0]);
+      for (const [key, anim] of animations.entries()) {
+        if (anim.character_id === charId) {
+          animations.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (norm === "DELETE FROM characters WHERE id = ?") {
+      characters.delete(String(params[0]));
+      return [];
+    }
+
     if (norm.startsWith("DELETE FROM revisions WHERE id = ?")) {
       revisions.delete(String(params[0]));
       return [];

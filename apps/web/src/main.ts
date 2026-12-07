@@ -1,6 +1,8 @@
 import "./styles.css";
 import {
   createAnimationSnapshot,
+  deleteAnimationRemote,
+  deleteCharacterRemote,
   fetchCharacter,
   fetchCharactersResult,
   fetchHealth,
@@ -13,10 +15,17 @@ import {
 import { initExporter, openExportDialog, openImportDialog } from "./exporter";
 import { initInspector, renderInspector, renderLists } from "./inspector";
 import {
+  canRedo,
+  canUndo,
+  clearHistory,
   getAnim,
   getChar,
   getState,
   notify,
+  pushHistory,
+  redo,
+  removeAnimation,
+  removeCharacter,
   saveToLocalStorage,
   setActiveAnimation,
   setActiveCharacter,
@@ -24,6 +33,7 @@ import {
   setSyncState,
   stop,
   subscribe,
+  undo,
   type StoreEvent,
 } from "./store";
 import { initTimeline, renderTimeline, syncPlaybackUI } from "./timeline";
@@ -48,7 +58,9 @@ function escapeHtml(raw: string): string {
 }
 
 const characterSelect = requireEl<HTMLSelectElement>("characterSelect");
+const deleteCharBtn = requireEl<HTMLButtonElement>("deleteCharBtn");
 const animationSelect = requireEl<HTMLSelectElement>("animationSelect");
+const deleteAnimBtn = requireEl<HTMLButtonElement>("deleteAnimBtn");
 const addAnimBtn = requireEl<HTMLButtonElement>("addAnimBtn");
 const importZipBtn = requireEl<HTMLButtonElement>("importZipBtn");
 const zipFileInput = requireEl<HTMLInputElement>("zipFileInput");
@@ -64,10 +76,14 @@ const addBoneBtn = requireEl<HTMLButtonElement>("addBoneBtn");
 const boneListEl = requireEl<HTMLElement>("boneList");
 const addPartFileBtn = requireEl<HTMLButtonElement>("addPartFileBtn");
 const partFileInput = requireEl<HTMLInputElement>("partFileInput");
+const showAllSlotsBtn = requireEl<HTMLButtonElement>("showAllSlotsBtn");
 const slotListEl = requireEl<HTMLElement>("slotList");
 
 const toolSelectBtn = requireEl<HTMLButtonElement>("toolSelectBtn");
 const toolMeshBtn = requireEl<HTMLButtonElement>("toolMeshBtn");
+const toolBoxBtn = requireEl<HTMLButtonElement>("toolBoxBtn");
+const undoBtn = requireEl<HTMLButtonElement>("undoBtn");
+const redoBtn = requireEl<HTMLButtonElement>("redoBtn");
 const onionSkinChk = requireEl<HTMLInputElement>("onionSkinChk");
 const showBonesChk = requireEl<HTMLInputElement>("showBonesChk");
 const showBoxesChk = requireEl<HTMLInputElement>("showBoxesChk");
@@ -89,6 +105,11 @@ const durationInput = requireEl<HTMLInputElement>("durationInput");
 const playbackStateBadge = requireEl<HTMLElement>("playbackStateBadge");
 const setKeyBtn = requireEl<HTMLButtonElement>("setKeyBtn");
 const delKeyBtn = requireEl<HTMLButtonElement>("delKeyBtn");
+const timelineScrubberBar = requireEl<HTMLElement>("timelineScrubberBar");
+const timelineScrubber = requireEl<HTMLInputElement>("timelineScrubber");
+const scrubberFrameLabel = requireEl<HTMLElement>("scrubberFrameLabel");
+const scrubberDurationLabel = requireEl<HTMLElement>("scrubberDurationLabel");
+const timelineRuler = requireEl<HTMLElement>("timelineRuler");
 const phasesBar = requireEl<HTMLElement>("phasesBar");
 const tracksContainer = requireEl<HTMLElement>("tracksContainer");
 const playheadLine = requireEl<HTMLElement>("playheadLine");
@@ -158,9 +179,21 @@ function syncSelectors(): void {
 
   toolSelectBtn.classList.toggle("active", state.toolMode === "bone");
   toolMeshBtn.classList.toggle("active", state.toolMode === "mesh");
+  toolBoxBtn.classList.toggle("active", state.toolMode === "box");
+  const selectedSlot = ch.slots.find((s) => s.id === state.selectedSlotId) ?? null;
+  const selectedPart = selectedSlot ? ch.parts[selectedSlot.partId] : undefined;
+  if (selectedPart) {
+    const cols = Math.max(2, selectedPart.meshCols || 4);
+    const rows = Math.max(2, selectedPart.meshRows || 4);
+    toolMeshBtn.textContent = `メッシュ頂点（${cols}×${rows}）`;
+  } else {
+    toolMeshBtn.textContent = "メッシュ頂点";
+  }
   onionSkinChk.checked = state.showOnionSkin;
   showBonesChk.checked = state.showBones;
   showBoxesChk.checked = state.showBoxes;
+  undoBtn.disabled = !canUndo();
+  redoBtn.disabled = !canRedo();
 }
 
 function syncWorkerBadge(): void {
@@ -243,6 +276,7 @@ async function checkWorkerConnection(): Promise<void> {
   }
 
   if (updated) {
+    clearHistory();
     saveToLocalStorage();
     notify("full");
   }
@@ -398,6 +432,7 @@ initInspector({
   charArchetypeBadge,
   boneListEl,
   slotListEl,
+  showAllSlotsBtn,
   inspectorBodyEl,
 });
 initTimeline({
@@ -412,6 +447,11 @@ initTimeline({
   frameInfoBadge,
   setKeyBtn,
   delKeyBtn,
+  timelineRuler,
+  timelineScrubberBar,
+  timelineScrubber,
+  scrubberFrameLabel,
+  scrubberDurationLabel,
   phasesBar,
   tracksContainer,
   playheadLine,
@@ -442,12 +482,74 @@ animationSelect.addEventListener("change", () => {
   setActiveAnimation(animationSelect.value);
 });
 
+async function deleteOnWorkerIfOnline(
+  deleteFn: () => Promise<{ ok: boolean; status?: number; error?: string }>,
+): Promise<boolean> {
+  if (!getState().workerOnline) return true;
+  setSyncState(true, "syncing", "Worker から削除中...");
+  const res = await deleteFn();
+  if (!res.ok && res.status !== 404) {
+    const msg =
+      res.status === 401
+        ? "認証が必要です（接続設定からトークンを入力）"
+        : "Worker 削除エラー";
+    setSyncState(true, "error", msg);
+    showToast(
+      `サーバーからの削除に失敗しました: ${res.error ?? "unknown error"}`,
+      true,
+    );
+    return false;
+  }
+  setSyncState(true, "synced", "Worker 同期済み");
+  return true;
+}
+
+deleteCharBtn.addEventListener("click", () => {
+  void (async () => {
+    const ch = getChar();
+    const confirmed = window.confirm(
+      `キャラクター「${ch.name}」(${ch.id}) を削除しますか？\n\nツール（エディタ／サーバー）側のデータのみ削除されます。ゲーム側のファイルには影響しません。`,
+    );
+    if (!confirmed) return;
+
+    const ok = await deleteOnWorkerIfOnline(() => deleteCharacterRemote(ch.id));
+    if (!ok) return;
+
+    removeCharacter(ch.id);
+    void loadCharacterImagesFromWorker(getChar());
+    showToast(`キャラクター「${ch.name}」をツールから削除しました。`);
+  })();
+});
+
+deleteAnimBtn.addEventListener("click", () => {
+  void (async () => {
+    const state = getState();
+    const ch = getChar();
+    const animName = state.activeAnimName;
+    if (!getAnim(ch)) return;
+
+    const confirmed = window.confirm(
+      `アニメーション「${animName}」（キャラ: ${ch.name}）を削除しますか？\n\nツール（エディタ／サーバー）側のデータのみ削除されます。ゲーム側のファイルには影響しません。`,
+    );
+    if (!confirmed) return;
+
+    const ok = await deleteOnWorkerIfOnline(() =>
+      deleteAnimationRemote(ch.id, animName),
+    );
+    if (!ok) return;
+
+    removeAnimation(ch.id, animName);
+    showToast(`アニメーション「${animName}」をツールから削除しました。`);
+  })();
+});
+
 addAnimBtn.addEventListener("click", () => {
   const name = window.prompt("新規アニメーション名（例: dash_attack）:", "dash_attack");
   if (!name) return;
   const trimmed = name.trim();
   if (!trimmed) return;
   const ch = getChar();
+  pushHistory();
   ch.animations = ch.animations ?? {};
   ch.animations[trimmed] = {
     durationFrames: 36,
@@ -552,6 +654,7 @@ addBoneBtn.addEventListener("click", () => {
     return;
   }
   const state = getState();
+  pushHistory();
   ch.bones.push({
     id,
     role: "limb",
@@ -580,6 +683,7 @@ partFileInput.addEventListener("change", () => {
   const img = new Image();
 
   img.onload = async () => {
+    pushHistory();
     setPartImage(ch.id, partId, img);
     const maxDim = 200;
     const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
@@ -632,6 +736,13 @@ toolMeshBtn.addEventListener("click", () => {
   notify("full");
 });
 
+toolBoxBtn.addEventListener("click", () => {
+  const state = getState();
+  state.toolMode = "box";
+  state.showBoxes = true;
+  notify("full");
+});
+
 onionSkinChk.addEventListener("change", () => {
   getState().showOnionSkin = onionSkinChk.checked;
   notify("viewport");
@@ -649,8 +760,42 @@ showBoxesChk.addEventListener("change", () => {
 
 flipFacingBtn.addEventListener("click", () => {
   const ch = getChar();
+  pushHistory();
   ch.facing = ch.facing === "left" ? "right" : "left";
-  notify("viewport");
+  notify("full");
+});
+
+undoBtn.addEventListener("click", () => {
+  undo();
+});
+
+redoBtn.addEventListener("click", () => {
+  redo();
+});
+
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  const target = e.target;
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  ) {
+    return;
+  }
+  if (document.querySelector("dialog[open]")) {
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const key = e.key.toLowerCase();
+    if (key === "z" && !e.shiftKey) {
+      e.preventDefault();
+      undo();
+    } else if ((key === "y" && !e.shiftKey) || (key === "z" && e.shiftKey)) {
+      e.preventDefault();
+      redo();
+    }
+  }
 });
 
 resetViewBtn.addEventListener("click", () => {

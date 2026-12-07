@@ -18,6 +18,7 @@ import {
   getSortedSlotsAtFrame,
   guessMimeType,
   lerp,
+  resampleMeshOffsets,
   sampleMeshTrack,
   sampleSlotZOrder,
   sampleTrack,
@@ -360,6 +361,55 @@ describe("mesh tracks", () => {
     expect(bulk.map((k) => k.frame)).toEqual([5, 10]);
     expect(bulk[0].ease).toBe("stepped");
     expect(initial).toHaveLength(1);
+  });
+
+  it("upserts single vertex with custom cols and rows", () => {
+    const res = upsertMeshVertexOffset([], 4, 5, 4, 18, -6, {
+      cols: 6,
+      rows: 5,
+      ease: "linear",
+    });
+    expect(res).toHaveLength(1);
+    expect(res[0].offsets).toHaveLength(30);
+    expect(res[0].offsets.find((o) => o.c === 5 && o.r === 4)).toEqual({
+      c: 5,
+      r: 4,
+      dx: 18,
+      dy: -6,
+    });
+  });
+
+  it("resamples mesh offsets across grid expansion, shrink, identity, and empty input", () => {
+    const empty = resampleMeshOffsets(undefined, 4, 4, 3, 5);
+    expect(empty).toHaveLength(15);
+    expect(empty.every((o) => o.dx === 0 && o.dy === 0)).toBe(true);
+
+    const src2x2 = [
+      { c: 0, r: 0, dx: 0, dy: 0 },
+      { c: 1, r: 0, dx: 20, dy: 0 },
+      { c: 0, r: 1, dx: 0, dy: 40 },
+      { c: 1, r: 1, dx: 20, dy: 40 },
+    ];
+    const expanded = resampleMeshOffsets(src2x2, 2, 2, 3, 3);
+    expect(expanded).toHaveLength(9);
+    expect(expanded.find((o) => o.c === 1 && o.r === 1)).toEqual({
+      c: 1,
+      r: 1,
+      dx: 10,
+      dy: 20,
+    });
+    expect(expanded.find((o) => o.c === 2 && o.r === 2)).toEqual({
+      c: 2,
+      r: 2,
+      dx: 20,
+      dy: 40,
+    });
+
+    const same = resampleMeshOffsets(expanded, 3, 3, 3, 3);
+    expect(same).toEqual(expanded);
+
+    const shrunk = resampleMeshOffsets(expanded, 3, 3, 2, 2);
+    expect(shrunk).toEqual(src2x2);
   });
 });
 

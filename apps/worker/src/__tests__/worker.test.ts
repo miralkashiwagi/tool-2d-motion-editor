@@ -252,6 +252,87 @@ function createMockD1(): D1Database {
         : [];
     }
 
+    if (norm === "SELECT id, rig_json FROM characters WHERE id = ?") {
+      const hit = characters.get(String(params[0]));
+      return hit ? [{ id: hit.id, rig_json: hit.rig_json }] : [];
+    }
+
+    if (norm === "SELECT r2_key FROM animations WHERE character_id = ?") {
+      const charId = String(params[0]);
+      return [...animations.values()]
+        .filter((a) => a.character_id === charId)
+        .map((a) => ({ r2_key: a.r2_key }));
+    }
+
+    if (
+      norm ===
+      "SELECT r2_snapshot_key FROM revisions WHERE character_id = ? AND animation_name = ?"
+    ) {
+      const [character_id, animation_name] = params as [string, string];
+      return [...revisions.values()]
+        .filter(
+          (r) =>
+            r.character_id === character_id &&
+            r.animation_name === animation_name,
+        )
+        .map((r) => ({ r2_snapshot_key: r.r2_snapshot_key }));
+    }
+
+    if (norm === "SELECT r2_snapshot_key FROM revisions WHERE character_id = ?") {
+      const charId = String(params[0]);
+      return [...revisions.values()]
+        .filter((r) => r.character_id === charId)
+        .map((r) => ({ r2_snapshot_key: r.r2_snapshot_key }));
+    }
+
+    if (
+      norm ===
+      "DELETE FROM revisions WHERE character_id = ? AND animation_name = ?"
+    ) {
+      const [character_id, animation_name] = params as [string, string];
+      for (const [key, rev] of revisions.entries()) {
+        if (
+          rev.character_id === character_id &&
+          rev.animation_name === animation_name
+        ) {
+          revisions.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (norm === "DELETE FROM revisions WHERE character_id = ?") {
+      const charId = String(params[0]);
+      for (const [key, rev] of revisions.entries()) {
+        if (rev.character_id === charId) {
+          revisions.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (
+      norm === "DELETE FROM animations WHERE character_id = ? AND name = ?"
+    ) {
+      animations.delete(`${String(params[0])}\0${String(params[1])}`);
+      return [];
+    }
+
+    if (norm === "DELETE FROM animations WHERE character_id = ?") {
+      const charId = String(params[0]);
+      for (const [key, anim] of animations.entries()) {
+        if (anim.character_id === charId) {
+          animations.delete(key);
+        }
+      }
+      return [];
+    }
+
+    if (norm === "DELETE FROM characters WHERE id = ?") {
+      characters.delete(String(params[0]));
+      return [];
+    }
+
     if (norm.startsWith("DELETE FROM revisions WHERE id = ?")) {
       revisions.delete(String(params[0]));
       return [];
@@ -841,6 +922,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     const toolNames = listToolsJson.result.tools.map((t) => t.name);
     expect(toolNames).toEqual([
       "list_characters",
+      "upsert_character",
       "get_character_rig",
       "get_animation",
       "create_snapshot",
@@ -1189,5 +1271,294 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(await env.BUCKET.get(createdRevs[1].r2SnapshotKey)).toBeNull();
     expect(await env.BUCKET.get(createdRevs[2].r2SnapshotKey)).not.toBeNull();
     expect(await env.BUCKET.get(createdRevs[3].r2SnapshotKey)).not.toBeNull();
+  });
+
+  it("supports MCP upsert_character for creating a new rig and updating rig while preserving animations", async () => {
+    const env = createTestEnv();
+
+    const mcpCall = async (method: string, params?: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    // Create brand-new character from game data via MCP upsert_character
+    const createRes = await mcpCall("tools/call", {
+      name: "upsert_character",
+      arguments: {
+        id: "hero_knight",
+        name: "Hero Knight",
+        archetypeHint: "bipedal_warrior",
+        notes: "Registered directly from game data",
+        bones: [
+          {
+            id: "root",
+            role: "root",
+            parentId: null,
+            length: 0,
+            bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+          },
+          {
+            id: "sword_arm",
+            role: "weapon",
+            parentId: "root",
+            length: 48,
+            bindPose: { x: 8, y: 24, rot: 15, sx: 1, sy: 1 },
+          },
+        ],
+        slots: [
+          {
+            id: "slot_blade",
+            boneId: "sword_arm",
+            partId: "blade",
+            zOrder: 10,
+            visible: true,
+          },
+        ],
+        parts: {
+          blade: {
+            id: "blade",
+            name: "Knight Blade",
+            w: 64,
+            h: 24,
+            pivotX: 0.1,
+            pivotY: 0.5,
+            meshCols: 4,
+            meshRows: 4,
+          },
+        },
+      },
+    });
+    expect(createRes.result.isError).not.toBe(true);
+    expect(createRes.result.structuredContent).toMatchObject({
+      characterId: "hero_knight",
+      name: "Hero Knight",
+      projectId: "proj_test",
+      boneCount: 2,
+      slotCount: 1,
+      partCount: 1,
+      animationNames: [],
+    });
+
+    // Add an animation via MCP upsert_bone_keyframes
+    const keyRes = await mcpCall("tools/call", {
+      name: "upsert_bone_keyframes",
+      arguments: {
+        characterId: "hero_knight",
+        animationName: "slash",
+        keyframes: [{ boneId: "sword_arm", frame: 8, rot: -75 }],
+      },
+    });
+    expect(keyRes.result.isError).not.toBe(true);
+
+    // Update rig metadata/bones via upsert_character omitting animations -> preserves "slash"
+    const updateRes = await mcpCall("tools/call", {
+      name: "upsert_character",
+      arguments: {
+        id: "hero_knight",
+        name: "Hero Knight v2",
+        notes: "Added cape bone",
+        bones: [
+          {
+            id: "root",
+            role: "root",
+            parentId: null,
+            length: 0,
+            bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+          },
+          {
+            id: "sword_arm",
+            role: "weapon",
+            parentId: "root",
+            length: 52,
+            bindPose: { x: 8, y: 24, rot: 15, sx: 1, sy: 1 },
+          },
+          {
+            id: "cape",
+            role: "cloth",
+            parentId: "root",
+            length: 40,
+            bindPose: { x: -10, y: 20, rot: 10, sx: 1, sy: 1 },
+          },
+        ],
+      },
+    });
+    expect(updateRes.result.isError).not.toBe(true);
+    expect(updateRes.result.structuredContent).toMatchObject({
+      characterId: "hero_knight",
+      name: "Hero Knight v2",
+      boneCount: 3,
+      animationNames: ["slash"],
+    });
+
+    const getRes = await callWorker(env, "/api/characters/hero_knight");
+    expect(getRes.status).toBe(200);
+    const getJson = (await getRes.json()) as { character: CharacterSpec };
+    expect(getJson.character.bones).toHaveLength(3);
+    expect(getJson.character.animations.slash.boneTracks.sword_arm[0].rot).toBe(
+      -75,
+    );
+  });
+
+  it("deletes an animation and its revisions from D1 and R2 via DELETE /api/characters/:id/animations/:name", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    dragon.animations.wing_gust = createEmptyAnimation(30, false);
+
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const snapRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust/snapshots",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "human", note: "before delete" }),
+      },
+    );
+    expect(snapRes.status).toBe(201);
+    const snapJson = (await snapRes.json()) as { r2SnapshotKey: string };
+
+    const animKey = "projects/proj_test/characters/enemy_dragon/animations/wing_gust.json";
+    expect(await env.BUCKET.get(animKey)).not.toBeNull();
+    expect(await env.BUCKET.get(snapJson.r2SnapshotKey)).not.toBeNull();
+
+    const delRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust",
+      { method: "DELETE" },
+    );
+    expect(delRes.status).toBe(200);
+    const delJson = (await delRes.json()) as {
+      deleted: boolean;
+      characterId: string;
+      animationName: string;
+      deletedRevisions: number;
+      deletedR2Keys: string[];
+    };
+    expect(delJson).toMatchObject({
+      deleted: true,
+      characterId: "enemy_dragon",
+      animationName: "wing_gust",
+      deletedRevisions: 1,
+    });
+    expect(delJson.deletedR2Keys).toContain(animKey);
+    expect(delJson.deletedR2Keys).toContain(snapJson.r2SnapshotKey);
+
+    // R2 objects and D1 records are gone, while character and idle remain
+    expect(await env.BUCKET.get(animKey)).toBeNull();
+    expect(await env.BUCKET.get(snapJson.r2SnapshotKey)).toBeNull();
+
+    const getMissingAnim = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust",
+    );
+    expect(getMissingAnim.status).toBe(404);
+
+    const revsRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust/revisions",
+    );
+    expect(((await revsRes.json()) as { revisions: unknown[] }).revisions).toHaveLength(0);
+
+    const charRes = await callWorker(env, "/api/characters/enemy_dragon");
+    expect(charRes.status).toBe(200);
+    const charJson = (await charRes.json()) as { character: CharacterSpec };
+    expect(Object.keys(charJson.character.animations)).toEqual(["idle"]);
+
+    // Deleting again returns 404
+    const delAgain = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/wing_gust",
+      { method: "DELETE" },
+    );
+    expect(delAgain.status).toBe(404);
+  });
+
+  it("deletes a character, its animations, revisions, and part assets via DELETE /api/characters/:id", async () => {
+    const env = createTestEnv();
+
+    // Upload a part asset into R2 and reference its r2Key on the character
+    const partAssetKey = "projects/proj_test/characters/enemy_dragon/parts/dragon_body.svg";
+    await env.BUCKET.put(partAssetKey, "<svg />", {
+      httpMetadata: { contentType: "image/svg+xml" },
+    });
+
+    const dragon = createSampleDragon();
+    dragon.parts.body.r2Key = partAssetKey;
+    dragon.animations.wing_gust = createEmptyAnimation(30, false);
+
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const snapRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/idle/snapshots",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "ai" }),
+      },
+    );
+    const snapJson = (await snapRes.json()) as { r2SnapshotKey: string };
+    const idleKey = "projects/proj_test/characters/enemy_dragon/animations/idle.json";
+    const gustKey = "projects/proj_test/characters/enemy_dragon/animations/wing_gust.json";
+
+    const delRes = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "DELETE",
+    });
+    expect(delRes.status).toBe(200);
+    const delJson = (await delRes.json()) as {
+      deleted: boolean;
+      characterId: string;
+      deletedAnimations: number;
+      deletedRevisions: number;
+      deletedR2Keys: string[];
+    };
+    expect(delJson).toMatchObject({
+      deleted: true,
+      characterId: "enemy_dragon",
+      deletedAnimations: 2,
+      deletedRevisions: 1,
+    });
+    expect(delJson.deletedR2Keys).toEqual(
+      expect.arrayContaining([
+        partAssetKey,
+        idleKey,
+        gustKey,
+        snapJson.r2SnapshotKey,
+      ]),
+    );
+
+    expect(await env.BUCKET.get(partAssetKey)).toBeNull();
+    expect(await env.BUCKET.get(idleKey)).toBeNull();
+    expect(await env.BUCKET.get(gustKey)).toBeNull();
+    expect(await env.BUCKET.get(snapJson.r2SnapshotKey)).toBeNull();
+
+    const getMissingChar = await callWorker(env, "/api/characters/enemy_dragon");
+    expect(getMissingChar.status).toBe(404);
+
+    // Deleting missing character returns 404
+    const delMissing = await callWorker(env, "/api/characters/enemy_dragon", {
+      method: "DELETE",
+    });
+    expect(delMissing.status).toBe(404);
   });
 });

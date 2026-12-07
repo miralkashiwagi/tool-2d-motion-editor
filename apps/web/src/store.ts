@@ -1,5 +1,6 @@
 import {
   createEmptyAnimation,
+  resampleMeshOffsets,
   sampleMeshTrack,
   upsertMeshKeyframeOffsets,
   type AnimationSpec,
@@ -11,9 +12,10 @@ import {
   type MeshKeyframe,
   type SlotOrderKeyframe,
 } from "@motion-editor/shared";
+import { cloneSnapshot, HistoryStack } from "./history";
 import { createDefaultCharacters } from "./presets";
 
-export type ToolMode = "bone" | "mesh";
+export type ToolMode = "bone" | "mesh" | "box";
 export type TrackKind = "bone" | "mesh" | "slotOrder" | "box" | "event";
 export type SyncStatus = "local" | "synced" | "syncing" | "error";
 export type StoreEvent = "full" | "playback" | "viewport" | "sync";
@@ -22,6 +24,18 @@ export interface SelectedTrackKey {
   kind: TrackKind;
   targetId: string;
   index: number;
+}
+
+export interface HistorySnapshot {
+  characters: CharacterSpec[];
+  activeCharId: string;
+  activeAnimName: string;
+  frame: number;
+  selectedBoneId: string | null;
+  selectedSlotId: string | null;
+  selectedBoxId: string | null;
+  selectedMeshVertex: { c: number; r: number };
+  selectedKey: SelectedTrackKey | null;
 }
 
 export interface EditorState {
@@ -33,6 +47,7 @@ export interface EditorState {
   stopped: boolean;
   selectedBoneId: string | null;
   selectedSlotId: string | null;
+  selectedBoxId: string | null;
   selectedMeshVertex: { c: number; r: number };
   selectedKey: SelectedTrackKey | null;
   toolMode: ToolMode;
@@ -108,6 +123,7 @@ const state: EditorState = {
   stopped: true,
   selectedBoneId: initialChar?.bones[1]?.id ?? initialChar?.bones[0]?.id ?? null,
   selectedSlotId: initialChar?.slots[0]?.id ?? null,
+  selectedBoxId: null,
   selectedMeshVertex: { c: 3, r: 0 },
   selectedKey: null,
   toolMode: "bone",
@@ -124,6 +140,69 @@ const state: EditorState = {
 
 type Listener = (event: StoreEvent) => void;
 const listeners = new Set<Listener>();
+const history = new HistoryStack<HistorySnapshot>();
+
+export function captureHistorySnapshot(): HistorySnapshot {
+  return cloneSnapshot({
+    characters: state.characters,
+    activeCharId: state.activeCharId,
+    activeAnimName: state.activeAnimName,
+    frame: state.frame,
+    selectedBoneId: state.selectedBoneId,
+    selectedSlotId: state.selectedSlotId,
+    selectedBoxId: state.selectedBoxId,
+    selectedMeshVertex: state.selectedMeshVertex,
+    selectedKey: state.selectedKey,
+  });
+}
+
+function applyHistorySnapshot(snapshot: HistorySnapshot): void {
+  state.characters = snapshot.characters;
+  state.activeCharId = snapshot.activeCharId;
+  state.activeAnimName = snapshot.activeAnimName;
+  state.frame = snapshot.frame;
+  state.selectedBoneId = snapshot.selectedBoneId;
+  state.selectedSlotId = snapshot.selectedSlotId;
+  state.selectedBoxId = snapshot.selectedBoxId;
+  state.selectedMeshVertex = { ...snapshot.selectedMeshVertex };
+  state.selectedKey = snapshot.selectedKey ? { ...snapshot.selectedKey } : null;
+  state.playing = false;
+  state.stopped = false;
+}
+
+export function pushHistory(snapshot?: HistorySnapshot): void {
+  history.push(snapshot ?? captureHistorySnapshot());
+}
+
+export function undo(): boolean {
+  const prev = history.undo(captureHistorySnapshot());
+  if (!prev) return false;
+  applyHistorySnapshot(prev);
+  saveToLocalStorage();
+  notify("full");
+  return true;
+}
+
+export function redo(): boolean {
+  const next = history.redo(captureHistorySnapshot());
+  if (!next) return false;
+  applyHistorySnapshot(next);
+  saveToLocalStorage();
+  notify("full");
+  return true;
+}
+
+export function canUndo(): boolean {
+  return history.canUndo();
+}
+
+export function canRedo(): boolean {
+  return history.canRedo();
+}
+
+export function clearHistory(): void {
+  history.clear();
+}
 
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
@@ -289,6 +368,7 @@ export function setActiveCharacter(charId: string): void {
   state.stopped = true;
   state.selectedBoneId = target.bones[1]?.id ?? target.bones[0]?.id ?? null;
   state.selectedSlotId = target.slots[0]?.id ?? null;
+  state.selectedBoxId = null;
   state.selectedKey = null;
   notify("full");
 }
@@ -300,6 +380,7 @@ export function setActiveAnimation(animName: string): void {
   state.frame = 0;
   state.playing = false;
   state.stopped = true;
+  state.selectedBoxId = null;
   state.selectedKey = null;
   notify("full");
 }
@@ -307,7 +388,11 @@ export function setActiveAnimation(animName: string): void {
 export function upsertCharacter(
   charSpec: CharacterSpec,
   preferredAnimName?: string,
+  options?: { recordHistory?: boolean },
 ): void {
+  if (options?.recordHistory === true) {
+    pushHistory();
+  }
   const idx = state.characters.findIndex((c) => c.id === charSpec.id);
   if (idx >= 0) {
     state.characters[idx] = charSpec;
@@ -325,8 +410,93 @@ export function upsertCharacter(
   state.stopped = true;
   state.selectedBoneId = charSpec.bones[1]?.id ?? charSpec.bones[0]?.id ?? null;
   state.selectedSlotId = charSpec.slots[0]?.id ?? null;
+  state.selectedBoxId = null;
   state.selectedKey = null;
   notify("full");
+}
+
+export function removeCharacter(charId: string): boolean {
+  const idx = state.characters.findIndex((c) => c.id === charId);
+  if (idx < 0) return false;
+
+  state.characters.splice(idx, 1);
+  const keyPrefix = `${charId}:`;
+  for (const key of Array.from(state.partImages.keys())) {
+    if (key.startsWith(keyPrefix)) {
+      state.partImages.delete(key);
+    }
+  }
+
+  if (state.characters.length === 0) {
+    state.characters.push({
+      id: "new_character",
+      name: "新規キャラ",
+      fps: 60,
+      facing: "right",
+      parts: {},
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+      ],
+      slots: [],
+      animations: { idle: createEmptyAnimation() },
+    });
+  }
+
+  const nextChar =
+    state.characters.find((c) => c.id === state.activeCharId) ??
+    state.characters[0];
+  state.activeCharId = nextChar.id;
+  if (!nextChar.animations || Object.keys(nextChar.animations).length === 0) {
+    nextChar.animations = { idle: createEmptyAnimation() };
+  }
+  const animNames = Object.keys(nextChar.animations);
+  if (!nextChar.animations[state.activeAnimName]) {
+    state.activeAnimName = animNames[0];
+  }
+
+  state.frame = 0;
+  state.playing = false;
+  state.stopped = true;
+  state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
+  state.selectedSlotId = nextChar.slots[0]?.id ?? null;
+  state.selectedBoxId = null;
+  state.selectedKey = null;
+
+  saveToLocalStorage();
+  notify("full");
+  return true;
+}
+
+export function removeAnimation(charId: string, animName: string): boolean {
+  const ch = state.characters.find((c) => c.id === charId);
+  if (!ch || !ch.animations?.[animName]) return false;
+
+  delete ch.animations[animName];
+  if (Object.keys(ch.animations).length === 0) {
+    ch.animations.idle = createEmptyAnimation();
+  }
+
+  if (state.activeCharId === charId) {
+    const remaining = Object.keys(ch.animations);
+    if (!ch.animations[state.activeAnimName]) {
+      state.activeAnimName = remaining[0];
+    }
+    state.frame = 0;
+    state.playing = false;
+    state.stopped = true;
+    state.selectedBoxId = null;
+    state.selectedKey = null;
+  }
+
+  saveToLocalStorage();
+  notify("full");
+  return true;
 }
 
 export function upsertBoneKeyAtFrame(
@@ -402,6 +572,51 @@ export function upsertMeshVertexAtFrame(
   );
 }
 
+export function resizePartMeshGrid(
+  partId: string,
+  nextCols: number,
+  nextRows: number,
+): void {
+  const ch = getChar();
+  const part = ch.parts[partId];
+  if (!part) return;
+
+  const oldCols = Math.max(2, Math.round(part.meshCols || 4));
+  const oldRows = Math.max(2, Math.round(part.meshRows || 4));
+  const cols = Math.max(2, Math.min(32, Math.round(nextCols) || 4));
+  const rows = Math.max(2, Math.min(32, Math.round(nextRows) || 4));
+
+  if (oldCols !== cols || oldRows !== rows) {
+    pushHistory();
+    const targetSlotIds = new Set(
+      ch.slots.filter((s) => s.partId === partId).map((s) => s.id),
+    );
+    for (const anim of Object.values(ch.animations ?? {})) {
+      if (!anim.meshTracks) continue;
+      for (const slotId of targetSlotIds) {
+        const track = anim.meshTracks[slotId];
+        if (!track) continue;
+        anim.meshTracks[slotId] = track.map((kf) => ({
+          ...kf,
+          offsets: resampleMeshOffsets(kf.offsets, oldCols, oldRows, cols, rows),
+        }));
+      }
+    }
+    part.meshCols = cols;
+    part.meshRows = rows;
+  }
+
+  state.selectedMeshVertex.c = Math.max(
+    0,
+    Math.min(cols - 1, state.selectedMeshVertex.c),
+  );
+  state.selectedMeshVertex.r = Math.max(
+    0,
+    Math.min(rows - 1, state.selectedMeshVertex.r),
+  );
+  notify("full");
+}
+
 export function upsertSlotOrderKeyAtFrame(
   anim: AnimationSpec,
   slotId: string,
@@ -463,22 +678,29 @@ export function deleteSelectedKey(): boolean {
   if (sel.kind === "bone") {
     const track = anim.boneTracks?.[sel.targetId];
     if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    pushHistory();
     track.splice(sel.index, 1);
   } else if (sel.kind === "mesh") {
     const track = anim.meshTracks?.[sel.targetId];
     if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    pushHistory();
     track.splice(sel.index, 1);
   } else if (sel.kind === "slotOrder") {
     const track = anim.slotOrderTracks?.[sel.targetId];
     if (!track || sel.index < 0 || sel.index >= track.length) return false;
+    pushHistory();
     track.splice(sel.index, 1);
   } else if (sel.kind === "box") {
     const box = anim.boxes?.find((b) => b.id === sel.targetId);
     if (!box?.keys || sel.index < 0 || sel.index >= box.keys.length) return false;
+    pushHistory();
     box.keys.splice(sel.index, 1);
   } else if (sel.kind === "event") {
     if (!anim.events || sel.index < 0 || sel.index >= anim.events.length) return false;
+    pushHistory();
     anim.events.splice(sel.index, 1);
+  } else {
+    return false;
   }
 
   state.selectedKey = null;

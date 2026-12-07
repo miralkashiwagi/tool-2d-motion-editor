@@ -72,6 +72,8 @@ export function sampleMeshTrack(
 export interface UpsertMeshOptions {
   ease?: EaseType;
   aiEdited?: boolean;
+  cols?: number;
+  rows?: number;
 }
 
 function cloneKeyframes(keys: MeshKeyframe[]): MeshKeyframe[] {
@@ -113,7 +115,9 @@ export function upsertMeshVertexOffset(
   const isNew = !kf;
 
   if (!kf) {
-    const sampled = sampleMeshTrack(keys, frame, 4, 4);
+    const cols = Math.max(2, Math.round(options?.cols ?? 4));
+    const rows = Math.max(2, Math.round(options?.rows ?? 4));
+    const sampled = sampleMeshTrack(keys, frame, cols, rows);
     kf = { frame, ease: options?.ease ?? "cubic-out", offsets: sampled };
     next.push(kf);
   }
@@ -163,4 +167,55 @@ export function upsertMeshKeyframeOffsets(
   applyMetadata(kf, options, isNew);
   next.sort((a, b) => a.frame - b.frame);
   return next;
+}
+
+export function resampleMeshOffsets(
+  offsets: MeshVertexOffset[] | undefined,
+  oldCols: number,
+  oldRows: number,
+  newCols: number,
+  newRows: number,
+): MeshVertexOffset[] {
+  const oc = Math.max(2, Math.round(oldCols));
+  const or = Math.max(2, Math.round(oldRows));
+  const nc = Math.max(2, Math.round(newCols));
+  const nr = Math.max(2, Math.round(newRows));
+
+  const src = expandOffsets(createDefaultMeshOffsets(oc, or), offsets);
+  const getSrc = (c: number, r: number): MeshVertexOffset => src[r * oc + c];
+
+  const result: MeshVertexOffset[] = [];
+  for (let r = 0; r < nr; r++) {
+    const v = r / (nr - 1);
+    const sy = v * (or - 1);
+    const r0 = Math.floor(sy);
+    const r1 = Math.min(or - 1, r0 + 1);
+    const ty = sy - r0;
+
+    for (let c = 0; c < nc; c++) {
+      const u = c / (nc - 1);
+      const sx = u * (oc - 1);
+      const c0 = Math.floor(sx);
+      const c1 = Math.min(oc - 1, c0 + 1);
+      const tx = sx - c0;
+
+      const p00 = getSrc(c0, r0);
+      const p10 = getSrc(c1, r0);
+      const p01 = getSrc(c0, r1);
+      const p11 = getSrc(c1, r1);
+
+      const dxTop = lerp(p00.dx, p10.dx, tx);
+      const dxBot = lerp(p01.dx, p11.dx, tx);
+      const dyTop = lerp(p00.dy, p10.dy, tx);
+      const dyBot = lerp(p01.dy, p11.dy, tx);
+
+      result.push({
+        c,
+        r,
+        dx: lerp(dxTop, dxBot, ty),
+        dy: lerp(dyTop, dyBot, ty),
+      });
+    }
+  }
+  return result;
 }

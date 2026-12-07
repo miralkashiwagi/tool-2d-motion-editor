@@ -176,7 +176,7 @@ export async function importCharacterZip(file: File): Promise<ZipImportOutcome> 
 
   await Promise.all(imageTasks);
 
-  upsertCharacter(ch, preferredAnimName);
+  upsertCharacter(ch, preferredAnimName, { recordHistory: true });
   saveToLocalStorage();
 
   let syncedToWorker = false;

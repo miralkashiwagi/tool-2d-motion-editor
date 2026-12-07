@@ -287,6 +287,43 @@ export async function saveAnimation(
   return { ok: true, data: animation };
 }
 
+async function deleteRemoteResource(
+  path: string,
+): Promise<ApiResult<{ deleted: boolean }>> {
+  const res = await safeFetch(path, { method: "DELETE" });
+  if (!res) {
+    return { ok: false, error: "Worker に接続できませんでした。" };
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: res.status,
+      error: await readErrorMessage(res),
+    };
+  }
+  try {
+    const data = (await res.json()) as { deleted?: boolean };
+    return { ok: true, data: { deleted: data.deleted ?? true } };
+  } catch {
+    return { ok: true, data: { deleted: true } };
+  }
+}
+
+export async function deleteCharacterRemote(
+  characterId: string,
+): Promise<ApiResult<{ deleted: boolean }>> {
+  return deleteRemoteResource(`/api/characters/${encodeURIComponent(characterId)}`);
+}
+
+export async function deleteAnimationRemote(
+  characterId: string,
+  animName: string,
+): Promise<ApiResult<{ deleted: boolean }>> {
+  return deleteRemoteResource(
+    `/api/characters/${encodeURIComponent(characterId)}/animations/${encodeURIComponent(animName)}`,
+  );
+}
+
 export async function createAnimationSnapshot(
   characterId: string,
   animName: string,

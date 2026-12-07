@@ -13,6 +13,7 @@ import {
   isBoneAiEdited,
   isSlotAiEdited,
   notify,
+  pushHistory,
   setPausedAtFrame,
   stop,
   togglePlay,
@@ -22,6 +23,8 @@ import {
 
 const PX_PER_FRAME = 14;
 const LABEL_COL_WIDTH = 185;
+const SCRUBBER_THUMB_SIZE = 12;
+const TIMELINE_RIGHT_PAD = 24;
 
 interface TimelineDom {
   playBtn: HTMLButtonElement;
@@ -35,6 +38,11 @@ interface TimelineDom {
   frameInfoBadge: HTMLElement;
   setKeyBtn: HTMLButtonElement;
   delKeyBtn: HTMLButtonElement;
+  timelineRuler: HTMLElement;
+  timelineScrubberBar: HTMLElement;
+  timelineScrubber: HTMLInputElement;
+  scrubberFrameLabel: HTMLElement;
+  scrubberDurationLabel: HTMLElement;
   phasesBar: HTMLElement;
   tracksContainer: HTMLElement;
   playheadLine: HTMLElement;
@@ -73,8 +81,18 @@ export function syncPlaybackUI(): void {
   const anim = getAnim();
   const dur = Math.max(1, Number(anim?.durationFrames) || 42);
 
+  const trackWidthPx = dur * PX_PER_FRAME;
+  const totalWidthPx = trackWidthPx + LABEL_COL_WIDTH + TIMELINE_RIGHT_PAD;
+
   dom.frameInfoBadge.textContent = `Frame ${state.frame} / ${dur}`;
   dom.playheadLine.style.left = `${LABEL_COL_WIDTH + state.frame * PX_PER_FRAME}px`;
+  dom.timelineScrubberBar.style.width = `${totalWidthPx}px`;
+  dom.timelineScrubber.style.width = `${trackWidthPx + SCRUBBER_THUMB_SIZE}px`;
+  dom.timelineScrubber.disabled = !anim;
+  dom.timelineScrubber.max = String(dur);
+  dom.timelineScrubber.value = String(state.frame);
+  dom.scrubberFrameLabel.textContent = `${state.frame}F`;
+  dom.scrubberDurationLabel.textContent = `${dur}F`;
 
   if (state.playing) {
     dom.playBtn.textContent = "❚❚ 一時停止";
@@ -94,6 +112,7 @@ export function renderTimeline(): void {
   const anim = getAnim(ch);
 
   if (!anim) {
+    dom.timelineRuler.innerHTML = "";
     dom.phasesBar.innerHTML = "";
     dom.tracksContainer.innerHTML = `<div class="hint" style="padding:12px;">アニメーションがありません。</div>`;
     syncPlaybackUI();
@@ -107,7 +126,21 @@ export function renderTimeline(): void {
   dom.durationInput.value = String(dur);
   dom.loopChk.checked = anim.loop === true;
 
-  const totalWidthPx = dur * PX_PER_FRAME + LABEL_COL_WIDTH;
+  const totalWidthPx = dur * PX_PER_FRAME + LABEL_COL_WIDTH + TIMELINE_RIGHT_PAD;
+  dom.timelineRuler.style.width = `${totalWidthPx}px`;
+  const rulerTicks: string[] = [];
+  for (let f = 0; f <= dur; f++) {
+    const left = f * PX_PER_FRAME;
+    if (f % 5 === 0) {
+      rulerTicks.push(
+        `<div class="ruler-tick major" style="left:${left}px"></div><span class="ruler-num" style="left:${left}px">${f}</span>`,
+      );
+    } else {
+      rulerTicks.push(`<div class="ruler-tick" style="left:${left}px"></div>`);
+    }
+  }
+  dom.timelineRuler.innerHTML = `<div class="ruler-label">フレーム</div><div class="ruler-ticks">${rulerTicks.join("")}</div>`;
+
   dom.phasesBar.style.width = `${totalWidthPx}px`;
 
   dom.phasesBar.innerHTML = (anim.phases ?? [])
@@ -220,23 +253,32 @@ export function renderTimeline(): void {
     .join("");
 
   dom.tracksContainer.querySelectorAll<HTMLElement>(".track-lane").forEach((lane) => {
-    lane.addEventListener("click", (e) => {
-      const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.classList.contains("kf-dot")) return;
-
-      const rect = lane.getBoundingClientRect();
-      const f = Math.round((e.clientX - rect.left) / PX_PER_FRAME);
-      const kind = lane.dataset.kind as TrackKind | undefined;
-      const targetId = lane.dataset.target ?? "";
-
-      state.selectedKey = null;
-      if (kind === "bone" && targetId) {
-        state.selectedBoneId = targetId;
-      } else if ((kind === "mesh" || kind === "slotOrder") && targetId) {
-        state.selectedSlotId = targetId;
-      }
-      setPausedAtFrame(f);
-    });
+    attachScrubHandler(
+      lane,
+      (clientX) => {
+        const currentDur = Math.max(1, Number(getAnim()?.durationFrames) || 42);
+        const rect = lane.getBoundingClientRect();
+        return Math.max(
+          0,
+          Math.min(currentDur, Math.round((clientX - rect.left) / PX_PER_FRAME)),
+        );
+      },
+      {
+        shouldIgnore: (e) =>
+          Boolean((e.target as HTMLElement | null)?.closest(".kf-dot")),
+        onStart: () => {
+          const st = getState();
+          const kind = lane.dataset.kind as TrackKind | undefined;
+          const targetId = lane.dataset.target ?? "";
+          st.selectedKey = null;
+          if (kind === "bone" && targetId) {
+            st.selectedBoneId = targetId;
+          } else if ((kind === "mesh" || kind === "slotOrder") && targetId) {
+            st.selectedSlotId = targetId;
+          }
+        },
+      },
+    );
   });
 
   dom.tracksContainer.querySelectorAll<HTMLElement>(".kf-dot").forEach((dot) => {
@@ -277,6 +319,7 @@ function keyAtCurrentFrame(anim: AnimationSpec): void {
         cols,
         rows,
       );
+      pushHistory();
       anim.meshTracks = anim.meshTracks ?? {};
       anim.meshTracks[slot.id] = upsertMeshKeyframeOffsets(
         anim.meshTracks[slot.id] ?? [],
@@ -293,6 +336,7 @@ function keyAtCurrentFrame(anim: AnimationSpec): void {
     const { world } = computeWorldBones(ch, anim, state.frame);
     const wb = world.get(state.selectedBoneId);
     if (wb) {
+      pushHistory();
       upsertBoneKeyAtFrame(anim, state.selectedBoneId, state.frame, {
         x: wb.local.x,
         y: wb.local.y,
@@ -348,6 +392,56 @@ function tick(now: number): void {
   requestAnimationFrame(tick);
 }
 
+function attachScrubHandler(
+  el: HTMLElement,
+  calcFrame: (clientX: number) => number,
+  options?: {
+    shouldIgnore?: (e: PointerEvent) => boolean;
+    onStart?: (e: PointerEvent) => void;
+  },
+): void {
+  let activePointerId: number | null = null;
+
+  el.addEventListener("pointerdown", (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    if (options?.shouldIgnore?.(e)) return;
+    if (!getAnim()) return;
+
+    e.preventDefault();
+    activePointerId = e.pointerId;
+    el.setPointerCapture(e.pointerId);
+    options?.onStart?.(e);
+
+    accMs = 0;
+    const state = getState();
+    const frame = calcFrame(e.clientX);
+    if (frame !== state.frame || state.playing || state.stopped) {
+      setPausedAtFrame(frame, "playback");
+    }
+  });
+
+  el.addEventListener("pointermove", (e: PointerEvent) => {
+    if (activePointerId !== e.pointerId) return;
+    accMs = 0;
+    const frame = calcFrame(e.clientX);
+    if (frame !== getState().frame) {
+      setPausedAtFrame(frame, "playback");
+    }
+  });
+
+  const finishScrub = (e: PointerEvent) => {
+    if (activePointerId !== e.pointerId) return;
+    activePointerId = null;
+    if (el.hasPointerCapture(e.pointerId)) {
+      el.releasePointerCapture(e.pointerId);
+    }
+    notify("full");
+  };
+
+  el.addEventListener("pointerup", finishScrub);
+  el.addEventListener("pointercancel", finishScrub);
+}
+
 export function initTimeline(elements: TimelineDom): void {
   dom = elements;
 
@@ -374,6 +468,7 @@ export function initTimeline(elements: TimelineDom): void {
   dom.loopChk.addEventListener("change", () => {
     const anim = getAnim();
     if (!anim || !dom) return;
+    pushHistory();
     anim.loop = dom.loopChk.checked;
     notify("full");
   });
@@ -381,6 +476,7 @@ export function initTimeline(elements: TimelineDom): void {
   dom.fpsInput.addEventListener("change", () => {
     if (!dom) return;
     const ch = getChar();
+    pushHistory();
     ch.fps = Math.max(1, Math.min(120, Number(dom.fpsInput.value) || 60));
     notify("full");
   });
@@ -388,6 +484,7 @@ export function initTimeline(elements: TimelineDom): void {
   dom.durationInput.addEventListener("change", () => {
     const anim = getAnim();
     if (!anim || !dom) return;
+    pushHistory();
     anim.durationFrames = Math.max(
       1,
       Math.min(600, Number(dom.durationInput.value) || 42),
@@ -405,14 +502,42 @@ export function initTimeline(elements: TimelineDom): void {
     deleteSelectedKey();
   });
 
-  dom.phasesBar.addEventListener("click", (e) => {
+  dom.timelineScrubber.addEventListener("input", () => {
     if (!dom) return;
-    const rect = dom.phasesBar.getBoundingClientRect();
-    const x = e.clientX - rect.left - LABEL_COL_WIDTH;
-    if (x < 0) return;
-    const frame = Math.round(x / PX_PER_FRAME);
-    setPausedAtFrame(frame);
+    accMs = 0;
+    setPausedAtFrame(Number(dom.timelineScrubber.value), "playback");
   });
+
+  dom.timelineScrubber.addEventListener("change", () => {
+    notify("full");
+  });
+
+  const calcBarFrame = (el: HTMLElement, clientX: number): number => {
+    const dur = Math.max(1, Number(getAnim()?.durationFrames) || 42);
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left - LABEL_COL_WIDTH;
+    return Math.max(0, Math.min(dur, Math.round(x / PX_PER_FRAME)));
+  };
+
+  attachScrubHandler(
+    dom.timelineRuler,
+    (clientX) => calcBarFrame(dom!.timelineRuler, clientX),
+    {
+      shouldIgnore: (e) =>
+        Boolean((e.target as HTMLElement | null)?.closest(".ruler-label")),
+    },
+  );
+
+  attachScrubHandler(
+    dom.phasesBar,
+    (clientX) => calcBarFrame(dom!.phasesBar, clientX),
+    {
+      shouldIgnore: (e) => {
+        const rect = dom!.phasesBar.getBoundingClientRect();
+        return e.clientX - rect.left < LABEL_COL_WIDTH;
+      },
+    },
+  );
 
   lastTick = performance.now();
   requestAnimationFrame(tick);

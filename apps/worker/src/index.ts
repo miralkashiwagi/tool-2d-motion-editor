@@ -3,6 +3,8 @@ import { authorizeRequest } from "./auth";
 import { handleMcpRequest } from "./mcp";
 import {
   createSnapshot,
+  deleteAnimation,
+  deleteCharacter,
   getAnimation,
   getAsset,
   getCharacter,
@@ -297,6 +299,20 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
       const saved = await putAnimation(env, charId, animName, animation);
       return jsonResponse(saved);
     }
+    if (method === "DELETE") {
+      const result = await deleteAnimation(env, charId, animName);
+      if (!result.deleted) {
+        return jsonResponse(
+          { error: `Animation not found: ${charId}/${animName}` },
+          404,
+        );
+      }
+      return jsonResponse({
+        characterId: charId,
+        animationName: animName,
+        ...result,
+      });
+    }
   }
 
   const charMatch = pathname.match(/^\/api\/characters\/([^/]+)$/);
@@ -313,6 +329,16 @@ async function handleRoute(request: Request, env: Env): Promise<Response> {
       const body = await parseJsonBody<CharacterSpec>(request);
       const character = await upsertCharacter(env, { ...body, id: charId });
       return jsonResponse({ character });
+    }
+    if (method === "DELETE") {
+      const result = await deleteCharacter(env, charId);
+      if (!result.deleted) {
+        return jsonResponse({ error: `Character not found: ${charId}` }, 404);
+      }
+      return jsonResponse({
+        characterId: charId,
+        ...result,
+      });
     }
   }
 
