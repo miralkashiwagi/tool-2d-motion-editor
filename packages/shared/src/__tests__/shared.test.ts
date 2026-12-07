@@ -18,6 +18,7 @@ import {
   getSortedSlotsAtFrame,
   guessMimeType,
   lerp,
+  normalizeAnimation,
   resampleMeshOffsets,
   sampleMeshTrack,
   sampleSlotZOrder,
@@ -811,5 +812,94 @@ describe("diffAnimations & formatAnimationDiffSummary", () => {
     expect(summary).toContain("hitbox_main");
     expect(summary).toContain("payload changed");
     expect(summary).toContain("spawn_vfx");
+  });
+});
+
+describe("normalizeAnimation", () => {
+  it("returns an empty animation for null, undefined, or empty object", () => {
+    const empty = createEmptyAnimation();
+    expect(normalizeAnimation(null)).toEqual(empty);
+    expect(normalizeAnimation(undefined)).toEqual(empty);
+    expect(normalizeAnimation({})).toEqual(empty);
+    expect(normalizeAnimation([] as unknown as Partial<AnimationSpec>)).toEqual(
+      empty,
+    );
+  });
+
+  it("fills missing boxes, events, phases, and track maps while preserving partial values", () => {
+    const partial = {
+      durationFrames: 24,
+      loop: true,
+      boneTracks: {
+        root: [{ frame: 0, x: 1, y: 2, rot: 15, sx: 1, sy: 1 }],
+      },
+    } as Partial<AnimationSpec>;
+
+    const normalized = normalizeAnimation(partial);
+    expect(normalized).toEqual({
+      durationFrames: 24,
+      loop: true,
+      phases: [],
+      boneTracks: {
+        root: [{ frame: 0, x: 1, y: 2, rot: 15, sx: 1, sy: 1 }],
+      },
+      meshTracks: {},
+      slotOrderTracks: {},
+      boxes: [],
+      events: [],
+    });
+  });
+
+  it("falls back invalid durationFrames and loop and normalizes missing box keys", () => {
+    const normalized = normalizeAnimation({
+      durationFrames: -10,
+      loop: "yes" as unknown as boolean,
+      boxes: [
+        {
+          id: "hitbox_1",
+          type: "hitbox",
+          boneId: "arm",
+        } as unknown as AnimationSpec["boxes"][number],
+      ],
+    });
+
+    expect(normalized.durationFrames).toBe(36);
+    expect(normalized.loop).toBe(false);
+    expect(normalized.boxes).toEqual([
+      {
+        id: "hitbox_1",
+        type: "hitbox",
+        boneId: "arm",
+        keys: [],
+      },
+    ]);
+  });
+
+  it("preserves all valid AnimationSpec fields", () => {
+    const full: AnimationSpec = {
+      durationFrames: 48,
+      loop: true,
+      phases: [{ name: "active", startFrame: 5, endFrame: 12 }],
+      boneTracks: {
+        root: [{ frame: 0, x: 0, y: 0, rot: 0, sx: 1, sy: 1 }],
+      },
+      meshTracks: {
+        slot_body: [{ frame: 0, offsets: [{ c: 0, r: 0, dx: 2, dy: -1 }] }],
+      },
+      slotOrderTracks: {
+        slot_body: [{ frame: 0, zOrder: 10 }],
+      },
+      boxes: [
+        {
+          id: "hurt_body",
+          type: "hurtbox",
+          boneId: "root",
+          keys: [{ frame: 0, active: true, x: -10, y: 0, w: 20, h: 30 }],
+        },
+      ],
+      events: [{ frame: 5, name: "play_se", params: { cue: "slash" } }],
+    };
+
+    expect(normalizeAnimation(full)).toEqual(full);
   });
 });

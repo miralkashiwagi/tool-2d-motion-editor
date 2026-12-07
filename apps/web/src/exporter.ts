@@ -1,6 +1,7 @@
 import {
   buildExportPayload,
   buildMotionSummary,
+  normalizeAnimation,
   type AnimationSpec,
   type CharacterSpec,
 } from "@motion-editor/shared";
@@ -57,6 +58,16 @@ function isCharacterSpecLike(obj: ParsedImportJson): obj is CharacterSpec {
   );
 }
 
+function normalizeAnimationsMap(
+  animations?: Record<string, AnimationSpec>,
+): Record<string, AnimationSpec> {
+  const normalized: Record<string, AnimationSpec> = {};
+  for (const [animName, anim] of Object.entries(animations ?? {})) {
+    normalized[animName] = normalizeAnimation(anim);
+  }
+  return normalized;
+}
+
 export function openExportDialog(): void {
   if (!dom) return;
   const ch = getChar();
@@ -107,8 +118,11 @@ function applyImportedJson(): void {
 
     if (Array.isArray(parsed.characters) && parsed.characters.length > 0) {
       pushHistory();
-      state.characters = parsed.characters;
-      const first = parsed.characters[0];
+      state.characters = parsed.characters.map((incomingChar) => ({
+        ...incomingChar,
+        animations: normalizeAnimationsMap(incomingChar.animations),
+      }));
+      const first = state.characters[0];
       state.activeCharId = first.id;
       const firstAnim = Object.keys(first.animations ?? {})[0] ?? "default";
       state.activeAnimName = firstAnim;
@@ -117,18 +131,26 @@ function applyImportedJson(): void {
     } else if (parsed.character && isCharacterSpecLike(parsed.character)) {
       const incoming = {
         ...parsed.character,
-        animations: { ...(parsed.character.animations ?? {}) },
+        animations: normalizeAnimationsMap(parsed.character.animations),
       };
       if (parsed.animation && parsed.animationName) {
-        incoming.animations[parsed.animationName] = parsed.animation;
+        incoming.animations[parsed.animationName] = normalizeAnimation(
+          parsed.animation,
+        );
       }
       upsertCharacter(incoming, parsed.animationName, { recordHistory: true });
     } else if (isCharacterSpecLike(parsed)) {
-      upsertCharacter(parsed, undefined, { recordHistory: true });
+      const incoming = {
+        ...parsed,
+        animations: normalizeAnimationsMap(parsed.animations),
+      };
+      upsertCharacter(incoming, undefined, { recordHistory: true });
     } else if (parsed.animation && parsed.animationName) {
       pushHistory();
       ch.animations = ch.animations ?? {};
-      ch.animations[parsed.animationName] = parsed.animation;
+      ch.animations[parsed.animationName] = normalizeAnimation(
+        parsed.animation,
+      );
       state.activeAnimName = parsed.animationName;
     } else if (
       parsed.durationFrames !== undefined ||

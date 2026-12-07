@@ -1,5 +1,6 @@
 import {
   guessMimeType,
+  normalizeAnimation,
   type AnimationSpec,
   type CharacterSpec,
 } from "@motion-editor/shared";
@@ -340,9 +341,9 @@ export async function getCharacter(
   for (const animRow of animRes.results ?? []) {
     const obj = await getD1Object(env, animRow.r2_key);
     if (obj) {
-      animations[animRow.name] = JSON.parse(
-        decoder.decode(obj.body),
-      ) as AnimationSpec;
+      animations[animRow.name] = normalizeAnimation(
+        JSON.parse(decoder.decode(obj.body)) as Partial<AnimationSpec>,
+      );
     }
   }
 
@@ -374,10 +375,11 @@ async function saveAnimationForProject(
   updatedAt: string;
   animation: AnimationSpec;
 }> {
+  const normalized = normalizeAnimation(animation);
   const r2Key = animationJsonKey(projectId, characterId, animName);
   const now = new Date().toISOString();
 
-  await putD1Object(env, r2Key, JSON.stringify(animation), "application/json");
+  await putD1Object(env, r2Key, JSON.stringify(normalized), "application/json");
 
   await env.DB.prepare(
     `INSERT INTO animations (id, character_id, name, r2_key, updated_at)
@@ -398,7 +400,7 @@ async function saveAnimationForProject(
     animationName: animName,
     r2Key,
     updatedAt: now,
-    animation,
+    animation: normalized,
   };
 }
 
@@ -476,9 +478,11 @@ export async function getAnimation(
   const obj = await getD1Object(env, row.r2_key);
   if (!obj) return null;
 
-  return JSON.parse(
-    new TextDecoder("utf-8").decode(obj.body),
-  ) as AnimationSpec;
+  return normalizeAnimation(
+    JSON.parse(
+      new TextDecoder("utf-8").decode(obj.body),
+    ) as Partial<AnimationSpec>,
+  );
 }
 
 export async function putAnimation(
@@ -610,9 +614,11 @@ export async function getRevision(
     );
   }
 
-  const animation = JSON.parse(
-    new TextDecoder("utf-8").decode(obj.body),
-  ) as AnimationSpec;
+  const animation = normalizeAnimation(
+    JSON.parse(
+      new TextDecoder("utf-8").decode(obj.body),
+    ) as Partial<AnimationSpec>,
+  );
   const record: RevisionRecord = {
     id: row.id,
     characterId: row.character_id,
@@ -677,9 +683,11 @@ export async function restoreRevision(
     );
   }
 
-  const animation = JSON.parse(
-    new TextDecoder("utf-8").decode(obj.body),
-  ) as AnimationSpec;
+  const animation = normalizeAnimation(
+    JSON.parse(
+      new TextDecoder("utf-8").decode(obj.body),
+    ) as Partial<AnimationSpec>,
+  );
   await putAnimation(env, row.character_id, row.animation_name, animation);
 
   return {

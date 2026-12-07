@@ -6,8 +6,11 @@ import {
   type BoneSpec,
   type BoxKeyframe,
   type CharacterSpec,
+  type CollisionBoxTrack,
   type EaseType,
+  type MeshKeyframe,
   type MotionEvent,
+  type PhaseRange,
   type SlotOrderKeyframe,
   type SlotSpec,
   type TransformTRS,
@@ -230,5 +233,44 @@ export function createEmptyAnimation(
     slotOrderTracks: {},
     boxes: [],
     events: [],
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function normalizeAnimation(
+  raw?: Partial<AnimationSpec> | null,
+): AnimationSpec {
+  if (!isPlainRecord(raw)) {
+    return createEmptyAnimation();
+  }
+
+  return {
+    durationFrames:
+      typeof raw.durationFrames === "number" &&
+      Number.isFinite(raw.durationFrames) &&
+      raw.durationFrames > 0
+        ? raw.durationFrames
+        : 36,
+    loop: typeof raw.loop === "boolean" ? raw.loop : false,
+    phases: Array.isArray(raw.phases) ? (raw.phases as PhaseRange[]) : [],
+    boneTracks: isPlainRecord(raw.boneTracks)
+      ? (raw.boneTracks as Record<string, BoneKeyframe[]>)
+      : {},
+    meshTracks: isPlainRecord(raw.meshTracks)
+      ? (raw.meshTracks as Record<string, MeshKeyframe[]>)
+      : {},
+    slotOrderTracks: isPlainRecord(raw.slotOrderTracks)
+      ? (raw.slotOrderTracks as Record<string, SlotOrderKeyframe[]>)
+      : {},
+    boxes: Array.isArray(raw.boxes)
+      ? (raw.boxes as CollisionBoxTrack[]).map((box) => ({
+          ...box,
+          keys: Array.isArray(box?.keys) ? box.keys : [],
+        }))
+      : [],
+    events: Array.isArray(raw.events) ? (raw.events as MotionEvent[]) : [],
   };
 }

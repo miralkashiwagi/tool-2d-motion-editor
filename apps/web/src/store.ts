@@ -1,5 +1,6 @@
 import {
   createEmptyAnimation,
+  normalizeAnimation,
   resampleMeshOffsets,
   sampleMeshTrack,
   upsertMeshKeyframeOffsets,
@@ -14,17 +15,21 @@ import {
 } from "@motion-editor/shared";
 import { cloneSnapshot, HistoryStack } from "./history";
 import { createDefaultCharacters } from "./presets";
+import {
+  copyTrackKeys,
+  dedupeTrackKeys,
+  deleteTrackKeys,
+  getTrackKeyFrame,
+  moveTrackKeys,
+  pasteTrackKeys,
+  type CopiedTrackKey,
+  type SelectedTrackKey,
+} from "./timeline-keys";
 
+export type { SelectedTrackKey, TrackKind } from "./timeline-keys";
 export type ToolMode = "bone" | "mesh" | "box";
-export type TrackKind = "bone" | "mesh" | "slotOrder" | "box" | "event";
 export type SyncStatus = "local" | "synced" | "syncing" | "error";
 export type StoreEvent = "full" | "playback" | "viewport" | "sync";
-
-export interface SelectedTrackKey {
-  kind: TrackKind;
-  targetId: string;
-  index: number;
-}
 
 export interface HistorySnapshot {
   characters: CharacterSpec[];
@@ -36,6 +41,7 @@ export interface HistorySnapshot {
   selectedBoxId: string | null;
   selectedMeshVertex: { c: number; r: number };
   selectedKey: SelectedTrackKey | null;
+  selectedKeys: SelectedTrackKey[];
 }
 
 export interface EditorState {
@@ -50,6 +56,7 @@ export interface EditorState {
   selectedBoxId: string | null;
   selectedMeshVertex: { c: number; r: number };
   selectedKey: SelectedTrackKey | null;
+  selectedKeys: SelectedTrackKey[];
   toolMode: ToolMode;
   showOnionSkin: boolean;
   showBones: boolean;
@@ -126,6 +133,7 @@ const state: EditorState = {
   selectedBoxId: null,
   selectedMeshVertex: { c: 3, r: 0 },
   selectedKey: null,
+  selectedKeys: [],
   toolMode: "bone",
   showOnionSkin: true,
   showBones: true,
@@ -141,6 +149,18 @@ const state: EditorState = {
 type Listener = (event: StoreEvent) => void;
 const listeners = new Set<Listener>();
 const history = new HistoryStack<HistorySnapshot>();
+let keyClipboard: CopiedTrackKey[] = [];
+
+export function setSelectedKeys(keys: SelectedTrackKey[]): void {
+  const deduped = dedupeTrackKeys(keys);
+  state.selectedKeys = deduped;
+  state.selectedKey = deduped[deduped.length - 1] ?? null;
+}
+
+export function clearSelectedKeys(): void {
+  state.selectedKeys = [];
+  state.selectedKey = null;
+}
 
 export function captureHistorySnapshot(): HistorySnapshot {
   return cloneSnapshot({
@@ -153,6 +173,7 @@ export function captureHistorySnapshot(): HistorySnapshot {
     selectedBoxId: state.selectedBoxId,
     selectedMeshVertex: state.selectedMeshVertex,
     selectedKey: state.selectedKey,
+    selectedKeys: state.selectedKeys,
   });
 }
 
@@ -165,7 +186,10 @@ function applyHistorySnapshot(snapshot: HistorySnapshot): void {
   state.selectedSlotId = snapshot.selectedSlotId;
   state.selectedBoxId = snapshot.selectedBoxId;
   state.selectedMeshVertex = { ...snapshot.selectedMeshVertex };
-  state.selectedKey = snapshot.selectedKey ? { ...snapshot.selectedKey } : null;
+  const fallbackKeys = snapshot.selectedKey ? [{ ...snapshot.selectedKey }] : [];
+  const restoredKeys = dedupeTrackKeys(snapshot.selectedKeys ?? fallbackKeys);
+  state.selectedKeys = restoredKeys;
+  state.selectedKey = restoredKeys[restoredKeys.length - 1] ?? null;
   state.playing = false;
   state.stopped = false;
 }
@@ -369,7 +393,7 @@ export function setActiveCharacter(charId: string): void {
   state.selectedBoneId = target.bones[1]?.id ?? target.bones[0]?.id ?? null;
   state.selectedSlotId = target.slots[0]?.id ?? null;
   state.selectedBoxId = null;
-  state.selectedKey = null;
+  clearSelectedKeys();
   notify("full");
 }
 
@@ -381,7 +405,7 @@ export function setActiveAnimation(animName: string): void {
   state.playing = false;
   state.stopped = true;
   state.selectedBoxId = null;
-  state.selectedKey = null;
+  clearSelectedKeys();
   notify("full");
 }
 
@@ -393,25 +417,33 @@ export function upsertCharacter(
   if (options?.recordHistory === true) {
     pushHistory();
   }
-  const idx = state.characters.findIndex((c) => c.id === charSpec.id);
-  if (idx >= 0) {
-    state.characters[idx] = charSpec;
-  } else {
-    state.characters.push(charSpec);
+  const normalizedAnimations: Record<string, AnimationSpec> = {};
+  for (const [animName, anim] of Object.entries(charSpec.animations ?? {})) {
+    normalizedAnimations[animName] = normalizeAnimation(anim);
   }
-  state.activeCharId = charSpec.id;
-  const animNames = Object.keys(charSpec.animations ?? {});
+  const nextChar: CharacterSpec = {
+    ...charSpec,
+    animations: normalizedAnimations,
+  };
+  const idx = state.characters.findIndex((c) => c.id === nextChar.id);
+  if (idx >= 0) {
+    state.characters[idx] = nextChar;
+  } else {
+    state.characters.push(nextChar);
+  }
+  state.activeCharId = nextChar.id;
+  const animNames = Object.keys(nextChar.animations);
   state.activeAnimName =
-    preferredAnimName && charSpec.animations?.[preferredAnimName]
+    preferredAnimName && nextChar.animations[preferredAnimName]
       ? preferredAnimName
       : animNames[0] ?? "default";
   state.frame = 0;
   state.playing = false;
   state.stopped = true;
-  state.selectedBoneId = charSpec.bones[1]?.id ?? charSpec.bones[0]?.id ?? null;
-  state.selectedSlotId = charSpec.slots[0]?.id ?? null;
+  state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
+  state.selectedSlotId = nextChar.slots[0]?.id ?? null;
   state.selectedBoxId = null;
-  state.selectedKey = null;
+  clearSelectedKeys();
   notify("full");
 }
 
@@ -466,7 +498,7 @@ export function removeCharacter(charId: string): boolean {
   state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
   state.selectedSlotId = nextChar.slots[0]?.id ?? null;
   state.selectedBoxId = null;
-  state.selectedKey = null;
+  clearSelectedKeys();
 
   saveToLocalStorage();
   notify("full");
@@ -491,7 +523,7 @@ export function removeAnimation(charId: string, animName: string): boolean {
     state.playing = false;
     state.stopped = true;
     state.selectedBoxId = null;
-    state.selectedKey = null;
+    clearSelectedKeys();
   }
 
   saveToLocalStorage();
@@ -670,40 +702,74 @@ export function upsertBoxKeyAtFrame(
   }
 }
 
+function getActiveSelectedKeys(): SelectedTrackKey[] {
+  if (state.selectedKeys.length > 0) return state.selectedKeys;
+  return state.selectedKey ? [state.selectedKey] : [];
+}
+
 export function deleteSelectedKey(): boolean {
   const anim = getAnim();
-  const sel = state.selectedKey;
-  if (!anim || !sel) return false;
+  const targets = getActiveSelectedKeys();
+  if (!anim || targets.length === 0) return false;
 
-  if (sel.kind === "bone") {
-    const track = anim.boneTracks?.[sel.targetId];
-    if (!track || sel.index < 0 || sel.index >= track.length) return false;
-    pushHistory();
-    track.splice(sel.index, 1);
-  } else if (sel.kind === "mesh") {
-    const track = anim.meshTracks?.[sel.targetId];
-    if (!track || sel.index < 0 || sel.index >= track.length) return false;
-    pushHistory();
-    track.splice(sel.index, 1);
-  } else if (sel.kind === "slotOrder") {
-    const track = anim.slotOrderTracks?.[sel.targetId];
-    if (!track || sel.index < 0 || sel.index >= track.length) return false;
-    pushHistory();
-    track.splice(sel.index, 1);
-  } else if (sel.kind === "box") {
-    const box = anim.boxes?.find((b) => b.id === sel.targetId);
-    if (!box?.keys || sel.index < 0 || sel.index >= box.keys.length) return false;
-    pushHistory();
-    box.keys.splice(sel.index, 1);
-  } else if (sel.kind === "event") {
-    if (!anim.events || sel.index < 0 || sel.index >= anim.events.length) return false;
-    pushHistory();
-    anim.events.splice(sel.index, 1);
-  } else {
-    return false;
+  const before = captureHistorySnapshot();
+  const deleted = deleteTrackKeys(anim, targets);
+  if (deleted === 0) return false;
+
+  pushHistory(before);
+  clearSelectedKeys();
+  notify("full");
+  return true;
+}
+
+export function copySelectedKeys(): number {
+  const anim = getAnim();
+  const targets = getActiveSelectedKeys();
+  if (!anim || targets.length === 0) return 0;
+
+  const copied = copyTrackKeys(anim, targets);
+  if (copied.length === 0) return 0;
+  keyClipboard = copied;
+  return copied.length;
+}
+
+export function pasteCopiedKeys(): boolean {
+  const anim = getAnim();
+  if (!anim || keyClipboard.length === 0) return false;
+
+  const dur = Math.max(1, Number(anim.durationFrames) || 42);
+  const before = captureHistorySnapshot();
+  const pasted = pasteTrackKeys(anim, keyClipboard, state.frame, dur);
+  if (pasted.length === 0) return false;
+
+  pushHistory(before);
+  setSelectedKeys(pasted);
+  notify("full");
+  return true;
+}
+
+export function nudgeSelectedKeys(deltaFrames: number): boolean {
+  const anim = getAnim();
+  const targets = getActiveSelectedKeys();
+  if (!anim || targets.length === 0) return false;
+
+  const dur = Math.max(1, Number(anim.durationFrames) || 42);
+  const before = captureHistorySnapshot();
+  const anchorKey = state.selectedKey ?? targets[targets.length - 1];
+  const anchorBeforeFrame = getTrackKeyFrame(anim, anchorKey);
+  const result = moveTrackKeys(anim, targets, deltaFrames, dur);
+  if (result.appliedDelta === 0) return false;
+
+  pushHistory(before);
+  setSelectedKeys(result.movedKeys);
+  if (anchorBeforeFrame !== null) {
+    state.frame = Math.max(
+      0,
+      Math.min(dur, anchorBeforeFrame + result.appliedDelta),
+    );
+    state.playing = false;
+    state.stopped = false;
   }
-
-  state.selectedKey = null;
   notify("full");
   return true;
 }

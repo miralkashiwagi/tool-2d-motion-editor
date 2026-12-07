@@ -2,6 +2,7 @@ import {
   extractZipArchive,
   findEntryByPath,
   guessMimeType,
+  normalizeAnimation,
   type AnimationSpec,
   type CharacterSpec,
   type PartSpec,
@@ -138,7 +139,11 @@ export async function importCharacterZip(file: File): Promise<ZipImportOutcome> 
   ch.parts = ch.parts ?? {};
   ch.bones = ch.bones ?? [];
   ch.slots = ch.slots ?? [];
-  ch.animations = ch.animations ?? {};
+  const normalizedAnimations: Record<string, AnimationSpec> = {};
+  for (const [animName, anim] of Object.entries(ch.animations ?? {})) {
+    normalizedAnimations[animName] = normalizeAnimation(anim);
+  }
+  ch.animations = normalizedAnimations;
 
   const warnings: string[] = [];
   let loadedCount = 0;

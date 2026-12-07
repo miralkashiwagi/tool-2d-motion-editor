@@ -742,21 +742,28 @@ async function handleGetAnimation(
     return toolError(`Animation not found: ${characterId}/${animationName}`);
   }
 
+  const phases = anim.phases ?? [];
+  const boneTracks = anim.boneTracks ?? {};
+  const meshTracks = anim.meshTracks ?? {};
+  const slotOrderTracks = anim.slotOrderTracks ?? {};
+  const boxes = anim.boxes ?? [];
+  const events = anim.events ?? [];
+
   const payload = {
     characterId,
     animationName,
     durationFrames: anim.durationFrames,
     loop: anim.loop,
-    phases: anim.phases,
-    boneTracks: anim.boneTracks,
-    meshTracks: anim.meshTracks,
-    slotOrderTracks: anim.slotOrderTracks,
-    boxes: anim.boxes,
-    events: anim.events,
+    phases,
+    boneTracks,
+    meshTracks,
+    slotOrderTracks,
+    boxes,
+    events,
   };
 
   return toolSuccess(
-    `Loaded animation ${characterId}/${animationName}: ${anim.durationFrames}F, loop=${anim.loop}, ${anim.phases.length} phase(s), ${Object.keys(anim.boneTracks).length} bone track(s), ${Object.keys(anim.meshTracks).length} mesh track(s), ${anim.boxes.length} box(es), ${anim.events.length} event(s).`,
+    `Loaded animation ${characterId}/${animationName}: ${anim.durationFrames}F, loop=${anim.loop}, ${phases.length} phase(s), ${Object.keys(boneTracks).length} bone track(s), ${Object.keys(meshTracks).length} mesh track(s), ${boxes.length} box(es), ${events.length} event(s).`,
     payload,
   );
 }
@@ -832,7 +839,9 @@ async function handleUpsertBoneKeyframes(
     createEmptyAnimation();
 
   const boneMap = new Map(char.bones.map((b) => [b.id, b]));
-  const boneTracks: Record<string, BoneKeyframe[]> = { ...anim.boneTracks };
+  const boneTracks: Record<string, BoneKeyframe[]> = {
+    ...(anim.boneTracks ?? {}),
+  };
   const warnings: string[] = [];
   let updatedCount = 0;
   let skippedCount = 0;
@@ -930,7 +939,7 @@ async function handleUpsertMeshKeyframes(
     createEmptyAnimation();
 
   const slotIds = new Set(char.slots.map((s) => s.id));
-  const meshTracks = { ...anim.meshTracks };
+  const meshTracks = { ...(anim.meshTracks ?? {}) };
   const warnings: string[] = [];
   let updatedCount = 0;
   let skippedCount = 0;
@@ -1014,11 +1023,11 @@ async function handleSetAttackWindow(
   const loop = typeof args.loop === "boolean" ? args.loop : anim.loop;
   const phases: PhaseRange[] = Array.isArray(args.phases)
     ? (args.phases as PhaseRange[]).map((p) => ({ ...p }))
-    : [...anim.phases];
+    : [...(anim.phases ?? [])];
 
-  let boxes: CollisionBoxTrack[] = anim.boxes.map((b) => ({
+  let boxes: CollisionBoxTrack[] = (anim.boxes ?? []).map((b) => ({
     ...b,
-    keys: b.keys.map((k) => ({ ...k })),
+    keys: (b.keys ?? []).map((k) => ({ ...k })),
   }));
 
   if (args.hitbox && typeof args.hitbox === "object") {
@@ -1074,7 +1083,7 @@ async function handleSetAttackWindow(
     }
   }
 
-  let events: MotionEvent[] = anim.events.map((e) => ({ ...e }));
+  let events: MotionEvent[] = (anim.events ?? []).map((e) => ({ ...e }));
   if (Array.isArray(args.events)) {
     const incoming = (args.events as MotionEvent[]).map((e) => ({ ...e }));
     if (args.replaceEvents === true) {

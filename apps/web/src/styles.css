@@ -695,6 +695,11 @@ input[type="range"].timeline-scrubber::-moz-range-thumb {
   cursor: pointer;
 }
 
+#tracksContainer,
+.tracks-container {
+  position: relative;
+}
+
 .kf-dot {
   position: absolute;
   top: 50%;
@@ -705,8 +710,15 @@ input[type="range"].timeline-scrubber::-moz-range-thumb {
   transform: rotate(45deg);
   background: var(--accent);
   border: 1px solid #ffffff;
-  cursor: pointer;
+  cursor: grab;
   z-index: 2;
+  transition: transform 0.08s ease, filter 0.08s ease;
+}
+
+.kf-dot:hover {
+  transform: rotate(45deg) scale(1.22);
+  filter: brightness(1.18);
+  z-index: 3;
 }
 
 .kf-dot.ai-edited {
@@ -732,6 +744,11 @@ input[type="range"].timeline-scrubber::-moz-range-thumb {
   transform: none;
 }
 
+.kf-dot.box-kf:hover,
+.kf-dot.ev-kf:hover {
+  transform: scale(1.22);
+}
+
 .kf-dot.selected {
   background: var(--warn);
   transform: rotate(45deg) scale(1.28);
@@ -741,6 +758,40 @@ input[type="range"].timeline-scrubber::-moz-range-thumb {
 .kf-dot.box-kf.selected,
 .kf-dot.ev-kf.selected {
   transform: scale(1.28);
+}
+
+.kf-dot.dragging {
+  cursor: grabbing;
+  z-index: 6;
+}
+
+.kf-dot.marquee-hit {
+  outline: 2px solid var(--warn);
+  outline-offset: 1px;
+  z-index: 4;
+}
+
+.timeline-marquee {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  background: rgba(78, 161, 255, 0.18);
+  z-index: 10;
+}
+
+.kf-drag-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: rgba(15, 19, 25, 0.94);
+  color: var(--text);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+  z-index: 20;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
 }
 
 .playhead-line {

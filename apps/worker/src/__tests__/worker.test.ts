@@ -1587,4 +1587,98 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(pngBytes);
   });
+
+  it("normalizes animations omitting boxes, events, and phases on save/load and in MCP tools", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    // Save an animation missing boxes, events, phases, meshTracks, slotOrderTracks
+    const partialAnim = {
+      durationFrames: 24,
+      loop: false,
+      boneTracks: {
+        wing: [{ frame: 0, x: 0, y: 0, rot: -20, sx: 1, sy: 1 }],
+      },
+    };
+    const putRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/partial_flap",
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(partialAnim),
+      },
+    );
+    expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as { animation: AnimationSpec };
+    expect(putJson.animation.phases).toEqual([]);
+    expect(putJson.animation.boxes).toEqual([]);
+    expect(putJson.animation.events).toEqual([]);
+    expect(putJson.animation.meshTracks).toEqual({});
+    expect(putJson.animation.slotOrderTracks).toEqual({});
+
+    const getAnimRes = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/partial_flap",
+    );
+    expect(getAnimRes.status).toBe(200);
+    const getAnimJson = (await getAnimRes.json()) as { animation: AnimationSpec };
+    expect(getAnimJson.animation.phases).toEqual([]);
+    expect(getAnimJson.animation.boxes).toEqual([]);
+    expect(getAnimJson.animation.events).toEqual([]);
+
+    // Also overwrite the stored JSON directly to simulate unnormalized legacy storage
+    const animKey =
+      "projects/proj_test/characters/enemy_dragon/animations/partial_flap.json";
+    await putAsset(env, animKey, JSON.stringify(partialAnim), "application/json");
+
+    const callMcpTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+      expect(json.result.isError).not.toBe(true);
+      return json.result;
+    };
+
+    const mcpGet = await callMcpTool("get_animation", {
+      characterId: "enemy_dragon",
+      animationName: "partial_flap",
+    });
+    expect(mcpGet.structuredContent.durationFrames).toBe(24);
+    expect(mcpGet.structuredContent.phases).toEqual([]);
+    expect(mcpGet.structuredContent.boxes).toEqual([]);
+    expect(mcpGet.structuredContent.events).toEqual([]);
+
+    const mcpAttack = await callMcpTool("set_attack_window", {
+      characterId: "enemy_dragon",
+      animationName: "partial_flap",
+      phases: [{ name: "active", startFrame: 6, endFrame: 12 }],
+    });
+    expect(mcpAttack.structuredContent.phases).toEqual([
+      { name: "active", startFrame: 6, endFrame: 12 },
+    ]);
+    expect(mcpAttack.structuredContent.boxes).toEqual([]);
+    expect(mcpAttack.structuredContent.events).toEqual([]);
+  });
 });

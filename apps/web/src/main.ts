@@ -12,16 +12,21 @@ import {
   setConnectionConfig,
   uploadPartAsset,
 } from "./api";
+import { patchHtml } from "./dom-patch";
 import { initExporter, openExportDialog, openImportDialog } from "./exporter";
 import { initInspector, renderInspector, renderLists } from "./inspector";
 import {
   canRedo,
   canUndo,
   clearHistory,
+  copySelectedKeys,
+  deleteSelectedKey,
   getAnim,
   getChar,
   getState,
   notify,
+  nudgeSelectedKeys,
+  pasteCopiedKeys,
   pushHistory,
   redo,
   removeAnimation,
@@ -30,9 +35,11 @@ import {
   setActiveAnimation,
   setActiveCharacter,
   setPartImage,
+  setPausedAtFrame,
   setSyncState,
   stop,
   subscribe,
+  togglePlay,
   undo,
   type StoreEvent,
 } from "./store";
@@ -162,20 +169,26 @@ function syncSelectors(): void {
   const ch = getChar();
   const anim = getAnim(ch);
 
-  characterSelect.innerHTML = state.characters
-    .map(
-      (c) =>
-        `<option value="${escapeHtml(c.id)}" ${c.id === ch.id ? "selected" : ""}>${escapeHtml(c.name)}</option>`,
-    )
-    .join("");
+  patchHtml(
+    characterSelect,
+    state.characters
+      .map(
+        (c) =>
+          `<option value="${escapeHtml(c.id)}" ${c.id === ch.id ? "selected" : ""}>${escapeHtml(c.name)}</option>`,
+      )
+      .join(""),
+  );
 
   const animNames = Object.keys(ch.animations ?? {});
-  animationSelect.innerHTML = animNames
-    .map(
-      (name) =>
-        `<option value="${escapeHtml(name)}" ${anim && name === state.activeAnimName ? "selected" : ""}>${escapeHtml(name)}</option>`,
-    )
-    .join("");
+  patchHtml(
+    animationSelect,
+    animNames
+      .map(
+        (name) =>
+          `<option value="${escapeHtml(name)}" ${anim && name === state.activeAnimName ? "selected" : ""}>${escapeHtml(name)}</option>`,
+      )
+      .join(""),
+  );
 
   toolSelectBtn.classList.toggle("active", state.toolMode === "bone");
   toolMeshBtn.classList.toggle("active", state.toolMode === "mesh");
@@ -791,10 +804,60 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     if (key === "z" && !e.shiftKey) {
       e.preventDefault();
       undo();
+      return;
     } else if ((key === "y" && !e.shiftKey) || (key === "z" && e.shiftKey)) {
       e.preventDefault();
       redo();
+      return;
+    } else if (key === "c" && !e.shiftKey) {
+      if (getState().selectedKeys.length > 0) {
+        e.preventDefault();
+        copySelectedKeys();
+      }
+      return;
+    } else if (key === "v" && !e.shiftKey) {
+      if (pasteCopiedKeys()) {
+        e.preventDefault();
+      }
+      return;
     }
+  }
+
+  if (
+    (e.key === "Delete" || e.key === "Backspace") &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !e.shiftKey
+  ) {
+    if (getState().selectedKeys.length > 0) {
+      e.preventDefault();
+      deleteSelectedKey();
+    }
+    return;
+  }
+
+  if (
+    (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+    !e.ctrlKey &&
+    !e.metaKey
+  ) {
+    const step = (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 5 : 1);
+    if (e.altKey) {
+      if (getState().selectedKeys.length > 0) {
+        e.preventDefault();
+        nudgeSelectedKeys(step);
+      }
+      return;
+    }
+    e.preventDefault();
+    setPausedAtFrame(getState().frame + step);
+    return;
+  }
+
+  if ((e.key === " " || e.code === "Space") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    togglePlay();
   }
 });
 
