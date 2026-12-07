@@ -1,5 +1,6 @@
 import { createEmptyAnimation, type CharacterSpec, type SyncChangeEvent } from "@motion-editor/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createDefaultCharacters } from "../presets";
 import {
   applyRemoteCharacter,
   applyRemoteCharacterDeleted,
@@ -22,6 +23,14 @@ import {
   undo,
   type StoreEvent,
 } from "../store";
+import {
+  USER_ACTIVITY_IDLE_MS,
+  isUserCurrentlyInteracting,
+  recordUserActivity,
+  resetUserActivityState,
+  setPointerDownState,
+  type DocumentLike,
+} from "../userActivity";
 
 function makeCharacter(
   id: string,
@@ -188,13 +197,80 @@ describe("store sync & dirty tracking", () => {
     expect(state.frame).toBe(9);
   });
 
-  it("applyRemoteCharacter() adds new character when not present", () => {
+  it("createDefaultCharacters() returns only enemy_wyvern_proto", () => {
+    const defaults = createDefaultCharacters();
+    expect(defaults).toHaveLength(1);
+    expect(defaults[0].id).toBe("enemy_wyvern_proto");
+  });
+
+  it("applyRemoteCharacter() prepends new character to index 0 without activating by default", () => {
     const newRemote = makeCharacter("char_c", "Hero C");
-    applyRemoteCharacter(newRemote);
+    const result = applyRemoteCharacter(newRemote);
 
     const state = getState();
-    expect(state.characters.some((c) => c.id === "char_c")).toBe(true);
+    expect(result).toEqual({ isNew: true, activated: false });
+    expect(state.characters.map((c) => c.id)).toEqual([
+      "char_c",
+      "char_a",
+      "char_b",
+    ]);
+    expect(state.activeCharId).toBe("char_a");
     expect(isCharacterDirty("char_c")).toBe(false);
+  });
+
+  it("applyRemoteCharacter() activates new character and resets frame/selection when activateIfNew is true", () => {
+    const state = getState();
+    state.frame = 18;
+    state.playing = true;
+    state.stopped = false;
+    state.selectedBoneId = "arm";
+    state.selectedSlotId = "slot_arm";
+    state.selectedBoxId = "box_hit";
+
+    const newRemote = makeCharacter("char_c", "Hero C", {
+      animNames: ["roar", "dive"],
+      boneIds: ["root_c", "wing_c"],
+      slotIds: ["slot_wing_c", "slot_tail_c"],
+    });
+    const result = applyRemoteCharacter(newRemote, { activateIfNew: true });
+
+    expect(result).toEqual({ isNew: true, activated: true });
+    expect(state.characters[0].id).toBe("char_c");
+    expect(state.activeCharId).toBe("char_c");
+    expect(state.activeAnimName).toBe("roar");
+    expect(state.frame).toBe(0);
+    expect(state.playing).toBe(false);
+    expect(state.stopped).toBe(true);
+    expect(state.selectedBoneId).toBe("wing_c");
+    expect(state.selectedSlotId).toBe("slot_wing_c");
+    expect(state.selectedBoxId).toBeNull();
+    expect(state.selectedKeys).toEqual([]);
+  });
+
+  it("applyRemoteCharacter() prepends new character without switching when activateIfNew is false", () => {
+    const state = getState();
+    state.frame = 7;
+
+    const newRemote = makeCharacter("char_c", "Hero C");
+    const result = applyRemoteCharacter(newRemote, { activateIfNew: false });
+
+    expect(result).toEqual({ isNew: true, activated: false });
+    expect(state.characters[0].id).toBe("char_c");
+    expect(state.activeCharId).toBe("char_a");
+    expect(state.frame).toBe(7);
+  });
+
+  it("applyRemoteCharacter() keeps active character and order when updating an existing character even if activateIfNew is true", () => {
+    const state = getState();
+    setActiveCharacter("char_a");
+    const updatedRemote = makeCharacter("char_b", "Hero B Updated");
+
+    const result = applyRemoteCharacter(updatedRemote, { activateIfNew: true });
+
+    expect(result).toEqual({ isNew: false, activated: false });
+    expect(state.characters.map((c) => c.id)).toEqual(["char_a", "char_b"]);
+    expect(state.activeCharId).toBe("char_a");
+    expect(state.characters[1].name).toBe("Hero B Updated");
   });
 
   it("setPendingRemoteUpdate() / clearPendingRemoteUpdate() track and emit sync events", () => {
@@ -255,5 +331,81 @@ describe("store sync & dirty tracking", () => {
 
     // Deleting non-existent id returns false
     expect(applyRemoteCharacterDeleted("does_not_exist")).toBe(false);
+  });
+});
+
+describe("user activity detection", () => {
+  const idleDoc: DocumentLike = {
+    querySelector: () => null,
+    activeElement: null,
+  };
+
+  beforeEach(() => {
+    resetStoreWith([makeCharacter("char_a", "Hero A")]);
+    const state = getState();
+    state.playing = false;
+    state.stopped = true;
+    resetUserActivityState();
+  });
+
+  it("returns false when no user interaction has occurred", () => {
+    expect(isUserCurrentlyInteracting(1_000, idleDoc)).toBe(false);
+  });
+
+  it("returns true within idle window after activity and false once 30 seconds elapse", () => {
+    expect(USER_ACTIVITY_IDLE_MS).toBe(30_000);
+    recordUserActivity(10_000);
+    expect(isUserCurrentlyInteracting(10_000, idleDoc)).toBe(true);
+    expect(
+      isUserCurrentlyInteracting(10_000 + USER_ACTIVITY_IDLE_MS - 1, idleDoc),
+    ).toBe(true);
+    expect(
+      isUserCurrentlyInteracting(10_000 + USER_ACTIVITY_IDLE_MS, idleDoc),
+    ).toBe(false);
+  });
+
+  it("returns true while pointer is down (dragging) and false after release past idle window", () => {
+    setPointerDownState(true, 1_000);
+    expect(isUserCurrentlyInteracting(50_000, idleDoc)).toBe(true);
+
+    setPointerDownState(false, 50_000);
+    expect(isUserCurrentlyInteracting(50_000, idleDoc)).toBe(false);
+  });
+
+  it("returns true when animation is playing", () => {
+    getState().playing = true;
+    expect(isUserCurrentlyInteracting(1_000, idleDoc)).toBe(true);
+  });
+
+  it("returns true when any character has unsaved dirty edits", () => {
+    markCharacterDirty("char_a", false);
+    expect(isUserCurrentlyInteracting(1_000, idleDoc)).toBe(true);
+  });
+
+  it("returns true when a modal dialog is open", () => {
+    const dialogDoc: DocumentLike = {
+      querySelector: (sel) => (sel === "dialog[open]" ? ({} as Element) : null),
+      activeElement: null,
+    };
+    expect(isUserCurrentlyInteracting(1_000, dialogDoc)).toBe(true);
+  });
+
+  it("returns true when an input, textarea, select, or contentEditable element has focus", () => {
+    for (const tagName of ["INPUT", "TEXTAREA", "SELECT"]) {
+      const inputDoc: DocumentLike = {
+        querySelector: () => null,
+        activeElement: { tagName } as unknown as Element,
+      };
+      expect(isUserCurrentlyInteracting(1_000, inputDoc)).toBe(true);
+    }
+
+    const contentEditableDoc: DocumentLike = {
+      querySelector: () => null,
+      activeElement: {
+        tagName: "DIV",
+        isContentEditable: true,
+      } as unknown as Element,
+    };
+    expect(isUserCurrentlyInteracting(1_000, contentEditableDoc)).toBe(true);
   });
 });

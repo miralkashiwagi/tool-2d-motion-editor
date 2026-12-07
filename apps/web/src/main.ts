@@ -58,6 +58,10 @@ import {
 } from "./store";
 import { SyncClient } from "./syncClient";
 import { initTimeline, renderTimeline, syncPlaybackUI } from "./timeline";
+import {
+  initUserActivityTracking,
+  isUserCurrentlyInteracting,
+} from "./userActivity";
 import { initViewport, renderViewport } from "./viewport";
 import { importCharacterZip, loadCharacterImagesFromWorker } from "./zipClient";
 
@@ -339,7 +343,7 @@ async function syncMissingRemoteCharacters(): Promise<void> {
   if (!charsRes.ok || !charsRes.data) return;
 
   let updated = false;
-  for (const summary of charsRes.data) {
+  for (const summary of [...charsRes.data].reverse()) {
     if (isCharacterDirty(summary.id)) {
       continue;
     }
@@ -419,15 +423,29 @@ function handleRemoteChange(event: SyncChangeEvent): void {
         showToast("リモートで更新がありましたが、未保存の編集があるため保留しました。");
         return;
       }
-      applyRemoteCharacter(remoteChar);
+      const activateIfNew =
+        event.source === "ai" && !isUserCurrentlyInteracting();
+      const { isNew, activated } = applyRemoteCharacter(remoteChar, {
+        activateIfNew,
+      });
       void loadCharacterImagesFromWorker(remoteChar);
       saveToLocalStorage();
       notify("full");
-      showToast(
-        event.source === "ai"
-          ? "AI の変更を自動反映しました。"
-          : "リモートの変更を反映しました。",
-      );
+      if (event.source === "ai" && isNew && activated) {
+        showToast(
+          `AI が新キャラ「${remoteChar.name}」を登録し、表示を切り替えました。`,
+        );
+      } else if (event.source === "ai" && isNew && !activated) {
+        showToast(
+          `AI が新キャラ「${remoteChar.name}」をリストの先頭に追加しました。`,
+        );
+      } else {
+        showToast(
+          event.source === "ai"
+            ? "AI の変更を自動反映しました。"
+            : "リモートの変更を反映しました。",
+        );
+      }
     })();
   }
 }
@@ -471,7 +489,7 @@ async function checkWorkerConnection(): Promise<void> {
   }
 
   let updated = false;
-  for (const summary of remoteSummaries) {
+  for (const summary of [...remoteSummaries].reverse()) {
     const remoteChar = await fetchCharacter(summary.id);
     if (!remoteChar) continue;
     if (isCharacterDirty(remoteChar.id)) {
@@ -1137,5 +1155,6 @@ resetViewBtn.addEventListener("click", () => {
   notify("viewport");
 });
 
+initUserActivityTracking();
 renderAll();
 void checkWorkerConnection();

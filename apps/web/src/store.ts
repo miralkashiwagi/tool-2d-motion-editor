@@ -120,7 +120,7 @@ function loadInitialPersisted(): PersistedState {
   return {
     characters: defaults,
     activeCharId: defaults[0].id,
-    activeAnimName: Object.keys(defaults[0].animations)[0] ?? "slash_attack",
+    activeAnimName: Object.keys(defaults[0].animations)[0] ?? "glide_dive",
   };
 }
 
@@ -393,7 +393,10 @@ export function getAllPendingRemoteUpdates(): Array<{
   );
 }
 
-export function applyRemoteCharacter(remoteChar: CharacterSpec): void {
+export function applyRemoteCharacter(
+  remoteChar: CharacterSpec,
+  options?: { activateIfNew?: boolean },
+): { isNew: boolean; activated: boolean } {
   const normalizedAnimations: Record<string, AnimationSpec> = {};
   for (const [animName, anim] of Object.entries(remoteChar.animations ?? {})) {
     normalizedAnimations[animName] = normalizeAnimation(anim);
@@ -404,16 +407,30 @@ export function applyRemoteCharacter(remoteChar: CharacterSpec): void {
   };
 
   const idx = state.characters.findIndex((c) => c.id === nextChar.id);
+  const isNew = idx < 0;
   if (idx >= 0) {
     state.characters[idx] = nextChar;
   } else {
-    state.characters.push(nextChar);
+    state.characters.unshift(nextChar);
   }
 
   state.dirtyCharIds.delete(nextChar.id);
   state.pendingRemoteUpdates.delete(nextChar.id);
 
-  if (state.activeCharId === nextChar.id) {
+  let activated = false;
+  if (isNew && options?.activateIfNew === true) {
+    state.activeCharId = nextChar.id;
+    const animNames = Object.keys(nextChar.animations);
+    state.activeAnimName = animNames[0] ?? "default";
+    state.frame = 0;
+    state.playing = false;
+    state.stopped = true;
+    state.selectedBoneId = nextChar.bones[1]?.id ?? nextChar.bones[0]?.id ?? null;
+    state.selectedSlotId = nextChar.slots[0]?.id ?? null;
+    state.selectedBoxId = null;
+    clearSelectedKeys();
+    activated = true;
+  } else if (state.activeCharId === nextChar.id) {
     const animNames = Object.keys(nextChar.animations);
     if (!nextChar.animations[state.activeAnimName]) {
       state.activeAnimName = animNames[0] ?? "default";
@@ -445,6 +462,8 @@ export function applyRemoteCharacter(remoteChar: CharacterSpec): void {
       state.selectedBoxId = null;
     }
   }
+
+  return { isNew, activated };
 }
 
 /**
