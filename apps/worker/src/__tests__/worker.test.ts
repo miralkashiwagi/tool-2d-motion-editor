@@ -918,20 +918,34 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     });
     expect(initRes.status).toBe(200);
     const initJson = (await initRes.json()) as {
-      result: { serverInfo: { name: string }; capabilities: { tools: object } };
+      result: {
+        serverInfo: { name: string };
+        capabilities: { tools: object };
+        instructions?: string;
+      };
     };
     expect(initJson.result.serverInfo.name).toBe("tool-2d-motion-editor-mcp");
+    expect(initJson.result.instructions).toContain("y-up");
+    expect(initJson.result.instructions).toContain("deg");
+    expect(initJson.result.instructions).toContain("ABSOLUTE");
+    expect(initJson.result.instructions).toContain("get_schema_guide");
 
     const notifRes = await mcpCall("notifications/initialized", {}, null);
     expect(notifRes.status).toBe(202);
 
     const listToolsRes = await mcpCall("tools/list");
     const listToolsJson = (await listToolsRes.json()) as {
-      result: { tools: Array<{ name: string }> };
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema: Record<string, unknown>;
+        }>;
+      };
     };
     const toolNames = listToolsJson.result.tools.map((t) => t.name);
     expect(toolNames).toEqual([
       "list_characters",
+      "get_schema_guide",
       "upsert_character",
       "get_character_rig",
       "get_animation",
@@ -944,6 +958,31 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "get_export_payload",
       "upload_part_asset",
     ]);
+
+    const upsertTool = listToolsJson.result.tools.find(
+      (t) => t.name === "upsert_character",
+    );
+    const animSchema = (
+      (upsertTool?.inputSchema.properties as Record<string, unknown>)
+        ?.animations as {
+        additionalProperties?: {
+          properties?: Record<string, unknown>;
+        };
+      }
+    )?.additionalProperties?.properties;
+    expect(animSchema).toBeDefined();
+    expect(Object.keys(animSchema ?? {})).toEqual(
+      expect.arrayContaining([
+        "durationFrames",
+        "loop",
+        "phases",
+        "boneTracks",
+        "meshTracks",
+        "slotOrderTracks",
+        "boxes",
+        "events",
+      ]),
+    );
 
     const callTool = async (name: string, args: Record<string, unknown>) => {
       const res = await mcpCall("tools/call", { name, arguments: args });
@@ -2535,5 +2574,264 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       partId: "wing_front",
     });
     expect(neitherProvidedMcp.result.isError).toBe(true);
+  });
+
+  it("returns schema guide via get_schema_guide and strictly validates upsert_character animations & warnings", async () => {
+    const env = createTestEnv();
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    // 1. get_schema_guide returns conventions, conversion checklist, and runnable examples
+    const guideRes = await callMcp("get_schema_guide", {});
+    expect(guideRes.result.isError).not.toBe(true);
+    expect(guideRes.result.content[0]?.text).toContain("y-up");
+    expect(guideRes.result.content[0]?.text).toContain("upsert_character");
+    expect(guideRes.result.content[0]?.text).toContain("upsert_bone_keyframes");
+    const guideStructured = guideRes.result.structuredContent as {
+      conventions: { coordinateSystem: { space: string }; angleUnit: string };
+      conversionChecklist: string[];
+      examples: {
+        upsert_character: Record<string, unknown>;
+        upsert_bone_keyframes: Record<string, unknown>;
+        upsert_mesh_keyframes: Record<string, unknown>;
+        set_attack_window: Record<string, unknown>;
+      };
+    };
+    expect(guideStructured.conventions.coordinateSystem.space).toBe("y-up");
+    expect(guideStructured.conventions.angleUnit).toContain("deg");
+    expect(guideStructured.conversionChecklist.length).toBeGreaterThanOrEqual(5);
+    expect(guideStructured.examples.upsert_character).toBeDefined();
+    expect(guideStructured.examples.upsert_bone_keyframes).toBeDefined();
+    expect(guideStructured.examples.upsert_mesh_keyframes).toBeDefined();
+    expect(guideStructured.examples.set_attack_window).toBeDefined();
+
+    // 2. Rejects malformed animations in upsert_character and does NOT persist the character
+    const nonArrayTrackRes = await callMcp("upsert_character", {
+      id: "bad_char_1",
+      name: "Bad Char 1",
+      bones: [{ id: "root", parentId: null, length: 0 }],
+      animations: {
+        tail_slam: {
+          boneTracks: {
+            tail: { frame: 0, rot: 45 }, // object instead of array
+          },
+        },
+      },
+    });
+    expect(nonArrayTrackRes.result.isError).toBe(true);
+    expect(nonArrayTrackRes.result.content[0]?.text).toContain(
+      "animations.tail_slam.boneTracks.tail must be an array",
+    );
+    expect(nonArrayTrackRes.result.content[0]?.text).toContain("get_schema_guide");
+    const getBad1 = await callWorker(env, "/api/characters/bad_char_1");
+    expect(getBad1.status).toBe(404);
+
+    const missingFrameRes = await callMcp("upsert_character", {
+      id: "bad_char_2",
+      name: "Bad Char 2",
+      bones: [{ id: "root", parentId: null, length: 0 }],
+      animations: {
+        tail_slam: {
+          boneTracks: {
+            tail: [{ rot: 30 }], // missing frame
+          },
+        },
+      },
+    });
+    expect(missingFrameRes.result.isError).toBe(true);
+    expect(missingFrameRes.result.content[0]?.text).toContain(
+      "animations.tail_slam.boneTracks.tail[0].frame must be a finite number",
+    );
+    const getBad2 = await callWorker(env, "/api/characters/bad_char_2");
+    expect(getBad2.status).toBe(404);
+
+    // Rejects duplicate bone IDs
+    const dupBoneRes = await callMcp("upsert_character", {
+      id: "bad_char_dup",
+      name: "Dup Bone Char",
+      bones: [
+        { id: "root", parentId: null, length: 0 },
+        { id: "root", parentId: null, length: 10 },
+      ],
+    });
+    expect(dupBoneRes.result.isError).toBe(true);
+    expect(dupBoneRes.result.content[0]?.text).toContain('Duplicate bone id "root"');
+
+    // 3. Valid upsert_character with full animations (boneTracks, meshTracks, boxes, phases, events)
+    const validRes = await callMcp("upsert_character", {
+      id: "slime_knight",
+      name: "Slime Knight",
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+        {
+          id: "tail",
+          role: "tail",
+          parentId: "root",
+          length: 40,
+          bindPose: { x: -12, y: 18, rot: -20, sx: 1, sy: 1 },
+        },
+      ],
+      slots: [
+        { id: "slot_tail", boneId: "tail", partId: "tail_part", zOrder: 1, visible: true },
+      ],
+      parts: {
+        tail_part: {
+          id: "tail_part",
+          name: "Tail",
+          w: 64,
+          h: 64,
+          pivotX: 0.5,
+          pivotY: 0.9,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      animations: {
+        tail_slam: {
+          durationFrames: 30,
+          loop: false,
+          phases: [
+            { name: "anticipation", startFrame: 0, endFrame: 9 },
+            { name: "active", startFrame: 10, endFrame: 16 },
+          ],
+          boneTracks: {
+            tail: [
+              { frame: 10, rot: 75, ease: "cubic-out" },
+              { frame: 0, x: -12, y: 18, rot: -20, sx: 1, sy: 1 },
+            ],
+          },
+          meshTracks: {
+            slot_tail: [
+              { frame: 10, offsets: [{ c: 2, r: 0, dx: 6, dy: -4 }] },
+            ],
+          },
+          boxes: [
+            {
+              id: "hitbox_tail",
+              type: "hitbox",
+              boneId: "tail",
+              keys: [
+                { frame: 0, active: false, x: 24, y: 12, w: 50, h: 40 },
+                { frame: 10, active: true, x: 24, y: 12, w: 50, h: 40 },
+                { frame: 17, active: false, x: 24, y: 12, w: 50, h: 40 },
+              ],
+            },
+          ],
+          events: [{ frame: 10, name: "play_se", params: { cue: "tail_hit" } }],
+        },
+      },
+    });
+    expect(validRes.result.isError).not.toBe(true);
+    expect(validRes.result.structuredContent).toMatchObject({
+      characterId: "slime_knight",
+      animationNames: ["tail_slam"],
+      warnings: [],
+    });
+
+    const getAnimRes = await callMcp("get_animation", {
+      characterId: "slime_knight",
+      animationName: "tail_slam",
+    });
+    expect(getAnimRes.result.isError).not.toBe(true);
+    const animData = getAnimRes.result.structuredContent as {
+      durationFrames: number;
+      phases: Array<{ name: string }>;
+      boneTracks: Record<
+        string,
+        Array<{ frame: number; x: number; y: number; rot: number; sx: number; sy: number }>
+      >;
+      meshTracks: Record<
+        string,
+        Array<{ frame: number; offsets: Array<{ c: number; r: number; dx: number; dy: number }> }>
+      >;
+      boxes: Array<{ id: string; boneId: string }>;
+      events: Array<{ frame: number; name: string }>;
+    };
+    expect(animData.durationFrames).toBe(30);
+    expect(animData.phases).toHaveLength(2);
+    // Sorted by frame and omitted x/y/sx/sy filled from tail.bindPose
+    expect(animData.boneTracks.tail).toEqual([
+      { frame: 0, x: -12, y: 18, rot: -20, sx: 1, sy: 1 },
+      { frame: 10, x: -12, y: 18, rot: 75, sx: 1, sy: 1, ease: "cubic-out" },
+    ]);
+    expect(animData.meshTracks.slot_tail[0]?.offsets[0]).toEqual({
+      c: 2,
+      r: 0,
+      dx: 6,
+      dy: -4,
+    });
+    expect(animData.boxes[0]?.id).toBe("hitbox_tail");
+    expect(animData.events[0]?.name).toBe("play_se");
+
+    // 4. Reference mismatches and out-of-range pivots emit warnings while still saving
+    const warnRes = await callMcp("upsert_character", {
+      id: "warn_char",
+      name: "Warn Char",
+      bones: [
+        { id: "root", parentId: null, length: 0 },
+        { id: "arm", parentId: "missing_parent", length: 20 },
+      ],
+      slots: [
+        { id: "slot_bad_bone", boneId: "missing_bone", partId: "p1" },
+        { id: "slot_bad_part", boneId: "arm", partId: "missing_part" },
+      ],
+      parts: {
+        p1: { id: "p1", name: "P1", w: 64, h: 64, pivotX: 32, pivotY: 0.5 },
+      },
+      animations: {
+        swing: {
+          boneTracks: {
+            ghost_bone: [{ frame: 0, rot: 10 }],
+          },
+          meshTracks: {
+            ghost_slot: [{ frame: 0, offsets: [{ c: 0, r: 0, dx: 1, dy: 1 }] }],
+          },
+          boxes: [
+            {
+              id: "hb",
+              type: "hitbox",
+              boneId: "ghost_bone",
+              keys: [{ frame: 0, active: true, x: 0, y: 0, w: 10, h: 10 }],
+            },
+          ],
+        },
+      },
+    });
+    expect(warnRes.result.isError).not.toBe(true);
+    const warnings = warnRes.result.structuredContent?.warnings as string[];
+    expect(warnings.some((w) => w.includes("missing_parent"))).toBe(true);
+    expect(warnings.some((w) => w.includes("missing_bone"))).toBe(true);
+    expect(warnings.some((w) => w.includes("missing_part"))).toBe(true);
+    expect(warnings.some((w) => w.includes("pivotX=32") && w.includes("normalized 0.0-1.0"))).toBe(
+      true,
+    );
+    expect(warnings.some((w) => w.includes("ghost_bone"))).toBe(true);
+    expect(warnings.some((w) => w.includes("ghost_slot"))).toBe(true);
+    expect(warnRes.result.content[0]?.text).toContain("Warnings (");
   });
 });

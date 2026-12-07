@@ -5,6 +5,7 @@ import {
   DEFAULT_TRANSFORM,
   diffAnimations,
   diffCharacterRigs,
+  EASINGS,
   formatAnimationDiffSummary,
   formatRigDiffMarkdown,
   upsertMeshKeyframeOffsets,
@@ -21,6 +22,7 @@ import {
   type MotionEvent,
   type PartSpec,
   type PhaseRange,
+  type SlotOrderKeyframe,
   type SlotSpec,
 } from "@motion-editor/shared";
 import {
@@ -52,6 +54,244 @@ interface McpToolResult {
   isError?: boolean;
 }
 
+const VALID_EASINGS = new Set<string>(EASINGS);
+
+const MCP_INSTRUCTIONS = [
+  "tool-2d-motion-editor MCP Server Conventions:",
+  "- Coordinate system: y-up (character-local: +x is forward, +y is up, origin (0, 0) is at the character's feet).",
+  "- Angle unit: deg (degrees, counter-clockwise CCW is positive).",
+  "- Bones: bindPose (x, y, rot, sx, sy) is parent-bone local (NOT world coordinates). At rot=0, bone length extends along +Y (upward), which differs by 90 deg from +X-based tools like Spine.",
+  "- Keyframes: boneTracks and upsert_bone_keyframes values (x, y, rot, sx, sy) are parent-local ABSOLUTE values (NOT deltas from bindPose). Only omitted fields fall back to an existing keyframe at the same frame or the bone's bindPose.",
+  "- Part pivots: pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with image top-left origin (pivotX=0 left / 1 right, pivotY=0 top / 1 bottom).",
+  "- Mesh deformation: meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
+  "- Hitboxes/Hurtboxes: boxes and set_attack_window x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
+  "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
+].join("\n");
+
+const EASE_SCHEMA = {
+  type: "string",
+  enum: [...EASINGS],
+  description: "Interpolation curve to the next keyframe (default linear).",
+};
+
+const ANIMATION_SPEC_SCHEMA = {
+  type: "object",
+  description:
+    "AnimationSpec object containing timing, phases, tracks, collision boxes, and events.",
+  properties: {
+    durationFrames: {
+      type: "number",
+      description: "Positive total duration in frames (default 36).",
+    },
+    loop: {
+      type: "boolean",
+      description: "Whether the animation loops (default false).",
+    },
+    phases: {
+      type: "array",
+      description:
+        "Motion phase ranges (e.g. anticipation, active, recovery).",
+      items: {
+        type: "object",
+        properties: {
+          name: {
+            type: "string",
+            description: "Phase identifier (e.g. anticipation, active, recovery).",
+          },
+          label: {
+            type: "string",
+            description: "Optional UI display label.",
+          },
+          startFrame: {
+            type: "number",
+            description: "Inclusive start frame.",
+          },
+          endFrame: {
+            type: "number",
+            description: "Inclusive end frame.",
+          },
+          color: {
+            type: "string",
+            description: "Optional hex/CSS color for timeline display.",
+          },
+        },
+        required: ["name", "startFrame", "endFrame"],
+        additionalProperties: false,
+      },
+    },
+    boneTracks: {
+      type: "object",
+      description:
+        "Map of boneId -> array of BoneKeyframe. x, y, rot, sx, sy are parent-local ABSOLUTE values (NOT deltas from bindPose); omitted fields inherit from bone bindPose.",
+      additionalProperties: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            frame: { type: "number", description: "Keyframe frame index." },
+            x: {
+              type: "number",
+              description: "Parent-local absolute X in px (+x forward).",
+            },
+            y: {
+              type: "number",
+              description: "Parent-local absolute Y in px (+y up).",
+            },
+            rot: {
+              type: "number",
+              description: "Parent-local absolute angle in deg (CCW positive).",
+            },
+            sx: { type: "number", description: "Local X scale (default 1)." },
+            sy: { type: "number", description: "Local Y scale (default 1)." },
+            ease: EASE_SCHEMA,
+            _aiEdited: {
+              type: "boolean",
+              description: "Optional flag marking AI-authored keyframes.",
+            },
+          },
+          required: ["frame"],
+          additionalProperties: false,
+        },
+      },
+    },
+    meshTracks: {
+      type: "object",
+      description:
+        "Map of slotId -> array of MeshKeyframe in part image-local space (+x right, +y down, pixels).",
+      additionalProperties: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            frame: { type: "number", description: "Keyframe frame index." },
+            ease: EASE_SCHEMA,
+            offsets: {
+              type: "array",
+              description: "Grid mesh vertex offsets at this frame.",
+              items: {
+                type: "object",
+                properties: {
+                  c: {
+                    type: "number",
+                    description: "Column index (0..meshCols-1).",
+                  },
+                  r: {
+                    type: "number",
+                    description: "Row index (0..meshRows-1).",
+                  },
+                  dx: {
+                    type: "number",
+                    description: "Image-local X offset in px (+x right).",
+                  },
+                  dy: {
+                    type: "number",
+                    description: "Image-local Y offset in px (+y down).",
+                  },
+                },
+                required: ["c", "r", "dx", "dy"],
+                additionalProperties: false,
+              },
+            },
+            _aiEdited: {
+              type: "boolean",
+              description: "Optional flag marking AI-authored keyframes.",
+            },
+          },
+          required: ["frame", "offsets"],
+          additionalProperties: false,
+        },
+      },
+    },
+    slotOrderTracks: {
+      type: "object",
+      description: "Map of slotId -> array of SlotOrderKeyframe.",
+      additionalProperties: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            frame: { type: "number", description: "Keyframe frame index." },
+            zOrder: {
+              type: "number",
+              description: "Draw order at this frame (smaller behind, larger in front).",
+            },
+            ease: EASE_SCHEMA,
+            _aiEdited: {
+              type: "boolean",
+              description: "Optional flag marking AI-authored keyframes.",
+            },
+          },
+          required: ["frame", "zOrder"],
+          additionalProperties: false,
+        },
+      },
+    },
+    boxes: {
+      type: "array",
+      description: "Collision box tracks (hitbox or hurtbox).",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Unique collision box track ID." },
+          type: {
+            type: "string",
+            enum: ["hitbox", "hurtbox"],
+            description: "Collision box type.",
+          },
+          boneId: {
+            type: "string",
+            description: "Anchor bone ID whose world position provides the origin.",
+          },
+          payload: {
+            type: "object",
+            description: "Optional gameplay metadata (e.g. damage, knockbackX).",
+          },
+          keys: {
+            type: "array",
+            description: "Stepped keyframes controlling box active state and bounds.",
+            items: {
+              type: "object",
+              properties: {
+                frame: { type: "number", description: "Keyframe frame index." },
+                active: { type: "boolean", description: "Whether box is active from this frame." },
+                x: {
+                  type: "number",
+                  description: "y-up X offset from boneId world position (unrotated, center-based).",
+                },
+                y: {
+                  type: "number",
+                  description: "y-up Y offset from boneId world position (unrotated, center-based).",
+                },
+                w: { type: "number", description: "Box width in px (center-based)." },
+                h: { type: "number", description: "Box height in px (center-based)." },
+              },
+              required: ["frame", "active", "x", "y", "w", "h"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["id", "type", "boneId", "keys"],
+        additionalProperties: false,
+      },
+    },
+    events: {
+      type: "array",
+      description: "Frame-triggered motion events (e.g. play_se, spawn_vfx).",
+      items: {
+        type: "object",
+        properties: {
+          frame: { type: "number", description: "Exact trigger frame." },
+          name: { type: "string", description: "Event name." },
+          params: { type: "object", description: "Optional event parameters." },
+        },
+        required: ["frame", "name"],
+        additionalProperties: false,
+      },
+    },
+  },
+  additionalProperties: false,
+};
+
 const MCP_TOOLS = [
   {
     name: "list_characters",
@@ -64,9 +304,19 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "get_schema_guide",
+    description:
+      "Return the canonical coordinate/rig/animation conventions, external-format conversion checklist, and minimal runnable JSON examples for upsert_character, upsert_bone_keyframes, upsert_mesh_keyframes, and set_attack_window. Call this before registering or converting motion data.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
     name: "upsert_character",
     description:
-      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. When updating an existing character, omitting animations preserves existing animations stored on the server.",
+      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. When updating an existing character, omitting animations preserves existing animations stored on the server.",
     inputSchema: {
       type: "object",
       properties: {
@@ -90,19 +340,50 @@ const MCP_TOOLS = [
           items: {
             type: "object",
             properties: {
-              id: { type: "string" },
-              role: { type: "string" },
-              parentId: { type: ["string", "null"] },
-              length: { type: "number" },
-              notes: { type: "string" },
+              id: { type: "string", description: "Unique bone ID (duplicates are rejected)" },
+              role: {
+                type: "string",
+                description:
+                  "Free-form bone role (e.g. root, core, pelvis, limb, wing, tail, weapon; default limb)",
+              },
+              parentId: {
+                type: ["string", "null"],
+                description: "Parent bone ID, or null for a root bone",
+              },
+              length: {
+                type: "number",
+                description:
+                  "Visual/rig bone length in px extending along local +Y (upward) at rot=0 (unlike Spine's +X axis)",
+              },
+              notes: {
+                type: "string",
+                description: "Optional rig or motion notes for this bone",
+              },
               bindPose: {
                 type: "object",
+                description:
+                  "Parent-local rest transform (NOT world coordinates). Omitted fields default to {x:0, y:0, rot:0, sx:1, sy:1}.",
                 properties: {
-                  x: { type: "number" },
-                  y: { type: "number" },
-                  rot: { type: "number" },
-                  sx: { type: "number" },
-                  sy: { type: "number" },
+                  x: {
+                    type: "number",
+                    description: "Parent-local X offset in px (+x forward, default 0)",
+                  },
+                  y: {
+                    type: "number",
+                    description: "Parent-local Y offset in px (+y up, default 0)",
+                  },
+                  rot: {
+                    type: "number",
+                    description: "Parent-local angle in degrees (CCW positive, default 0)",
+                  },
+                  sx: {
+                    type: "number",
+                    description: "Parent-local X scale (default 1)",
+                  },
+                  sy: {
+                    type: "number",
+                    description: "Parent-local Y scale (default 1)",
+                  },
                 },
                 additionalProperties: false,
               },
@@ -117,12 +398,31 @@ const MCP_TOOLS = [
           items: {
             type: "object",
             properties: {
-              id: { type: "string" },
-              boneId: { type: "string" },
-              partId: { type: "string" },
-              zOrder: { type: "number" },
-              visible: { type: "boolean" },
-              tags: { type: "array", items: { type: "string" } },
+              id: {
+                type: "string",
+                description: "Unique slot ID (referenced by meshTracks and slotOrderTracks)",
+              },
+              boneId: {
+                type: "string",
+                description: "ID of the BoneSpec driving this slot",
+              },
+              partId: {
+                type: "string",
+                description: "ID of the PartSpec in parts rendered by this slot",
+              },
+              zOrder: {
+                type: "number",
+                description: "Draw order (smaller behind, larger in front; default 0)",
+              },
+              visible: {
+                type: "boolean",
+                description: "Initial visibility (default true)",
+              },
+              tags: {
+                type: "array",
+                description: "Optional string tags for categorizing the slot",
+                items: { type: "string" },
+              },
             },
             required: ["id", "boneId", "partId"],
             additionalProperties: false,
@@ -134,19 +434,54 @@ const MCP_TOOLS = [
           additionalProperties: {
             type: "object",
             properties: {
-              id: { type: "string" },
-              name: { type: "string" },
-              file: { type: "string" },
-              src: { type: "string" },
-              r2Key: { type: "string" },
-              kind: { type: "string" },
-              w: { type: "number" },
-              h: { type: "number" },
-              color: { type: "string" },
-              pivotX: { type: "number" },
-              pivotY: { type: "number" },
-              meshCols: { type: "number" },
-              meshRows: { type: "number" },
+              id: {
+                type: "string",
+                description: "Part ID (defaults to the map key when omitted)",
+              },
+              name: {
+                type: "string",
+                description: "Display name (defaults to part id)",
+              },
+              file: {
+                type: "string",
+                description: "Relative asset path inside ZIP/R2 (e.g. parts/blade.svg)",
+              },
+              src: {
+                type: "string",
+                description: "Optional image URL or legacy relative path",
+              },
+              r2Key: {
+                type: "string",
+                description: "Optional storage object key for the uploaded asset",
+              },
+              kind: {
+                type: "string",
+                description: "Optional part category (e.g. body, wing, weapon)",
+              },
+              w: { type: "number", description: "Part image width in pixels (default 64)" },
+              h: { type: "number", description: "Part image height in pixels (default 64)" },
+              color: {
+                type: "string",
+                description: "Optional fallback hex color for placeholder rendering",
+              },
+              pivotX: {
+                type: "number",
+                description:
+                  "Normalized X pivot in [0.0, 1.0] from image LEFT edge (NOT pixels; 0=left, 0.5=center, 1=right; default 0.5)",
+              },
+              pivotY: {
+                type: "number",
+                description:
+                  "Normalized Y pivot in [0.0, 1.0] from image TOP edge (NOT pixels; 0=top, 0.5=center, 1=bottom; default 0.5)",
+              },
+              meshCols: {
+                type: "number",
+                description: "Grid mesh column count (default 4; valid vertex c is 0..meshCols-1)",
+              },
+              meshRows: {
+                type: "number",
+                description: "Grid mesh row count (default 4; valid vertex r is 0..meshRows-1)",
+              },
             },
             additionalProperties: false,
           },
@@ -154,8 +489,8 @@ const MCP_TOOLS = [
         animations: {
           type: "object",
           description:
-            "Optional object map of AnimationSpec. If omitted on update, existing animations are preserved.",
-          additionalProperties: { type: "object" },
+            "Optional object map of animationName -> AnimationSpec. Validated strictly; if omitted on update, existing animations are preserved.",
+          additionalProperties: ANIMATION_SPEC_SCHEMA,
         },
       },
       required: ["id", "name", "bones"],
@@ -208,34 +543,46 @@ const MCP_TOOLS = [
   {
     name: "upsert_bone_keyframes",
     description:
-      "Add or update bone keyframes with _aiEdited=true. Non-existent boneIds are skipped with warnings.",
+      "Add or update bone keyframes with _aiEdited=true. x, y, rot, sx, sy are parent-local ABSOLUTE values (y-up, deg CCW), NOT deltas from bindPose; only omitted fields fall back to an existing keyframe at the same frame or the bone's bindPose. Non-existent boneIds are skipped with warnings.",
     inputSchema: {
       type: "object",
       properties: {
-        characterId: { type: "string" },
-        animationName: { type: "string" },
+        characterId: { type: "string", description: "Target character ID" },
+        animationName: { type: "string", description: "Target animation name (created if absent)" },
         keyframes: {
           type: "array",
+          description: "Array of parent-local absolute bone keyframes",
           items: {
             type: "object",
             properties: {
-              boneId: { type: "string" },
-              frame: { type: "number" },
-              x: { type: "number" },
-              y: { type: "number" },
-              rot: { type: "number" },
-              sx: { type: "number" },
-              sy: { type: "number" },
-              ease: {
-                type: "string",
-                enum: [
-                  "linear",
-                  "stepped",
-                  "cubic-in",
-                  "cubic-out",
-                  "cubic-in-out",
-                ],
+              boneId: { type: "string", description: "Target bone ID" },
+              frame: { type: "number", description: "Keyframe frame index" },
+              x: {
+                type: "number",
+                description:
+                  "Parent-local absolute X in px (+x forward, NOT a delta from bindPose). Defaults to existing key or bindPose.x.",
               },
+              y: {
+                type: "number",
+                description:
+                  "Parent-local absolute Y in px (+y up, NOT a delta from bindPose). Defaults to existing key or bindPose.y.",
+              },
+              rot: {
+                type: "number",
+                description:
+                  "Parent-local absolute angle in degrees CCW (NOT a delta from bindPose). Defaults to existing key or bindPose.rot.",
+              },
+              sx: {
+                type: "number",
+                description:
+                  "Parent-local absolute X scale (NOT a delta from bindPose). Defaults to existing key or bindPose.sx.",
+              },
+              sy: {
+                type: "number",
+                description:
+                  "Parent-local absolute Y scale (NOT a delta from bindPose). Defaults to existing key or bindPose.sy.",
+              },
+              ease: EASE_SCHEMA,
             },
             required: ["boneId", "frame"],
             additionalProperties: false,
@@ -249,38 +596,37 @@ const MCP_TOOLS = [
   {
     name: "upsert_mesh_keyframes",
     description:
-      "Add or update grid mesh vertex offsets (c, r, dx, dy) for slots with _aiEdited=true. Non-existent slotIds are skipped with warnings.",
+      "Add or update grid mesh vertex offsets (c, r, dx, dy) for slots with _aiEdited=true in part image-local space (+x right, +y down, pixels). Non-existent slotIds are skipped with warnings.",
     inputSchema: {
       type: "object",
       properties: {
-        characterId: { type: "string" },
-        animationName: { type: "string" },
+        characterId: { type: "string", description: "Target character ID" },
+        animationName: { type: "string", description: "Target animation name (created if absent)" },
         keyframes: {
           type: "array",
+          description: "Array of slot mesh keyframes",
           items: {
             type: "object",
             properties: {
-              slotId: { type: "string" },
-              frame: { type: "number" },
-              ease: {
-                type: "string",
-                enum: [
-                  "linear",
-                  "stepped",
-                  "cubic-in",
-                  "cubic-out",
-                  "cubic-in-out",
-                ],
-              },
+              slotId: { type: "string", description: "Target slot ID" },
+              frame: { type: "number", description: "Keyframe frame index" },
+              ease: EASE_SCHEMA,
               offsets: {
                 type: "array",
+                description: "Vertex offsets in part image-local space (+x right, +y down, px)",
                 items: {
                   type: "object",
                   properties: {
-                    c: { type: "number" },
-                    r: { type: "number" },
-                    dx: { type: "number" },
-                    dy: { type: "number" },
+                    c: { type: "number", description: "Grid column index (0..meshCols-1)" },
+                    r: { type: "number", description: "Grid row index (0..meshRows-1)" },
+                    dx: {
+                      type: "number",
+                      description: "Image-local X displacement in pixels (+x right)",
+                    },
+                    dy: {
+                      type: "number",
+                      description: "Image-local Y displacement in pixels (+y down)",
+                    },
                   },
                   required: ["c", "r", "dx", "dy"],
                   additionalProperties: false,
@@ -299,24 +645,25 @@ const MCP_TOOLS = [
   {
     name: "set_attack_window",
     description:
-      "Configure attack phases (anticipation/active/recovery), active hitbox range with payload metadata, and motion events in one call.",
+      "Configure attack phases (anticipation/active/recovery), active hitbox range with payload metadata, and motion events in one call. Hitbox x, y are y-up offsets from boneId world position (unrotated, center-based w, h), and startFrame..endFrame are inclusive on both ends.",
     inputSchema: {
       type: "object",
       properties: {
-        characterId: { type: "string" },
-        animationName: { type: "string" },
-        durationFrames: { type: "number" },
-        loop: { type: "boolean" },
+        characterId: { type: "string", description: "Target character ID" },
+        animationName: { type: "string", description: "Target animation name (created if absent)" },
+        durationFrames: { type: "number", description: "Optional total animation duration in frames" },
+        loop: { type: "boolean", description: "Optional loop flag" },
         phases: {
           type: "array",
+          description: "Attack phase ranges (startFrame and endFrame are inclusive)",
           items: {
             type: "object",
             properties: {
-              name: { type: "string" },
-              label: { type: "string" },
-              startFrame: { type: "number" },
-              endFrame: { type: "number" },
-              color: { type: "string" },
+              name: { type: "string", description: "Phase name (e.g. anticipation, active, recovery)" },
+              label: { type: "string", description: "Optional UI display label" },
+              startFrame: { type: "number", description: "Inclusive start frame" },
+              endFrame: { type: "number", description: "Inclusive end frame" },
+              color: { type: "string", description: "Optional hex/CSS color" },
             },
             required: ["name", "startFrame", "endFrame"],
             additionalProperties: false,
@@ -324,34 +671,57 @@ const MCP_TOOLS = [
         },
         hitbox: {
           type: "object",
+          description:
+            "Active hitbox window. x, y are y-up offsets from boneId world position (rotation not applied); w, h are center-based dimensions; startFrame..endFrame are inclusive.",
           properties: {
-            id: { type: "string" },
-            boneId: { type: "string" },
-            startFrame: { type: "number" },
-            endFrame: { type: "number" },
-            x: { type: "number" },
-            y: { type: "number" },
-            w: { type: "number" },
-            h: { type: "number" },
-            payload: { type: "object" },
+            id: { type: "string", description: "Hitbox track ID (default hitbox_main)" },
+            boneId: {
+              type: "string",
+              description: "Anchor bone ID whose world position provides the offset origin",
+            },
+            startFrame: {
+              type: "number",
+              description: "First active frame (inclusive)",
+            },
+            endFrame: {
+              type: "number",
+              description: "Last active frame (inclusive; deactivated at endFrame + 1)",
+            },
+            x: {
+              type: "number",
+              description:
+                "y-up X offset in px from target boneId world position (rotation not applied, center-based)",
+            },
+            y: {
+              type: "number",
+              description:
+                "y-up Y offset in px from target boneId world position (rotation not applied, center-based)",
+            },
+            w: { type: "number", description: "Hitbox width in px (centered at offset)" },
+            h: { type: "number", description: "Hitbox height in px (centered at offset)" },
+            payload: { type: "object", description: "Optional gameplay hit payload (damage, knockback, etc.)" },
           },
           required: ["boneId", "startFrame", "endFrame", "x", "y", "w", "h"],
           additionalProperties: false,
         },
         events: {
           type: "array",
+          description: "Frame-triggered motion events",
           items: {
             type: "object",
             properties: {
-              frame: { type: "number" },
-              name: { type: "string" },
-              params: { type: "object" },
+              frame: { type: "number", description: "Trigger frame" },
+              name: { type: "string", description: "Event name" },
+              params: { type: "object", description: "Optional event parameters" },
             },
             required: ["frame", "name"],
             additionalProperties: false,
           },
         },
-        replaceEvents: { type: "boolean" },
+        replaceEvents: {
+          type: "boolean",
+          description: "If true, replace all existing events instead of merging by (frame, name)",
+        },
       },
       required: ["characterId", "animationName"],
       additionalProperties: false,
@@ -523,6 +893,609 @@ async function handleListCharacters(env: Env): Promise<McpToolResult> {
   );
 }
 
+function handleGetSchemaGuide(): McpToolResult {
+  const conventions = {
+    coordinateSystem: {
+      space: "y-up",
+      forwardAxis: "+x",
+      upAxis: "+y",
+      origin: "(0, 0) at character feet",
+    },
+    angleUnit: "deg (counter-clockwise CCW positive)",
+    boneAxis: "At rot=0, bone length extends along +Y (upward), 90 deg rotated from +X tools like Spine.",
+    bindPoseSpace: "Parent-bone local (NOT world coordinates).",
+    keyframeSemantics:
+      "boneTracks and upsert_bone_keyframes (x, y, rot, sx, sy) are parent-local ABSOLUTE values, NOT deltas from bindPose. Omitted fields fall back to existing keyframe or bindPose.",
+    pivotConvention:
+      "pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with top-left image origin (pivotX: 0=left..1=right, pivotY: 0=top..1=bottom).",
+    meshSpace:
+      "meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
+    boxOffsetConvention:
+      "boxes and set_attack_window (x, y, w, h) are y-up offsets from target boneId world position (rotation not applied), center-based w/h. startFrame..endFrame are inclusive.",
+    editingWorkflow: [
+      "get_schema_guide (before converting/registering)",
+      "get_character_rig / get_animation (when inspecting existing data)",
+      "create_snapshot (before modifying existing animations)",
+      "upsert_character / upsert_bone_keyframes / upsert_mesh_keyframes / set_attack_window",
+    ],
+  };
+
+  const conversionChecklist = [
+    "Radians -> Degrees: deg = rad * 180 / Math.PI (CCW positive in y-up).",
+    "Y-down -> Y-up: invert Y positions (y_yup = -y_ydown) and flip angle sign if source uses CW-positive in Y-down.",
+    "World -> Parent-local: convert world bone transforms to parent-relative (x, y, rot, sx, sy) before setting bindPose or boneTracks.",
+    "+X bone axis -> +Y bone axis: rotate bone base orientation by -90 deg (or adjust child/part attachment) because rot=0 points along +Y here.",
+    "Delta keyframes -> Absolute parent-local keyframes: add bindPose to delta values (abs = bindPose + delta) rather than passing deltas.",
+    "Pixel pivots -> Normalized 0..1 top-left: pivotX = px / w, pivotY = py / h (from top edge).",
+  ];
+
+  const examples = {
+    upsert_character: {
+      id: "slime_knight",
+      name: "Slime Knight",
+      fps: 60,
+      facing: "right",
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+        {
+          id: "tail",
+          role: "tail",
+          parentId: "root",
+          length: 40,
+          bindPose: { x: -12, y: 18, rot: -20, sx: 1, sy: 1 },
+        },
+      ],
+      slots: [
+        { id: "slot_tail", boneId: "tail", partId: "tail_part", zOrder: 1, visible: true },
+      ],
+      parts: {
+        tail_part: {
+          id: "tail_part",
+          name: "Tail",
+          w: 64,
+          h: 64,
+          pivotX: 0.5,
+          pivotY: 0.9,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      animations: {
+        tail_slam: {
+          durationFrames: 30,
+          loop: false,
+          phases: [
+            { name: "anticipation", startFrame: 0, endFrame: 9 },
+            { name: "active", startFrame: 10, endFrame: 16 },
+            { name: "recovery", startFrame: 17, endFrame: 29 },
+          ],
+          boneTracks: {
+            tail: [
+              { frame: 0, x: -12, y: 18, rot: -20, sx: 1, sy: 1, ease: "cubic-out" },
+              { frame: 10, x: -12, y: 18, rot: 75, sx: 1, sy: 1, ease: "linear" },
+            ],
+          },
+          meshTracks: {
+            slot_tail: [
+              { frame: 10, offsets: [{ c: 2, r: 0, dx: 6, dy: -4 }], ease: "cubic-out" },
+            ],
+          },
+          boxes: [
+            {
+              id: "hitbox_tail",
+              type: "hitbox",
+              boneId: "tail",
+              payload: { damage: 18 },
+              keys: [
+                { frame: 0, active: false, x: 24, y: 12, w: 50, h: 40 },
+                { frame: 10, active: true, x: 24, y: 12, w: 50, h: 40 },
+                { frame: 17, active: false, x: 24, y: 12, w: 50, h: 40 },
+              ],
+            },
+          ],
+          events: [{ frame: 10, name: "play_se", params: { cue: "tail_hit" } }],
+        },
+      },
+    },
+    upsert_bone_keyframes: {
+      characterId: "slime_knight",
+      animationName: "tail_slam",
+      keyframes: [
+        { boneId: "tail", frame: 5, rot: -45, ease: "cubic-in" },
+        { boneId: "tail", frame: 10, x: -12, y: 18, rot: 75, sx: 1.1, sy: 1, ease: "cubic-out" },
+      ],
+    },
+    upsert_mesh_keyframes: {
+      characterId: "slime_knight",
+      animationName: "tail_slam",
+      keyframes: [
+        {
+          slotId: "slot_tail",
+          frame: 10,
+          ease: "cubic-out",
+          offsets: [{ c: 3, r: 0, dx: 10, dy: -6 }],
+        },
+      ],
+    },
+    set_attack_window: {
+      characterId: "slime_knight",
+      animationName: "tail_slam",
+      durationFrames: 30,
+      loop: false,
+      phases: [
+        { name: "anticipation", startFrame: 0, endFrame: 9 },
+        { name: "active", startFrame: 10, endFrame: 16 },
+        { name: "recovery", startFrame: 17, endFrame: 29 },
+      ],
+      hitbox: {
+        id: "hitbox_tail",
+        boneId: "tail",
+        startFrame: 10,
+        endFrame: 16,
+        x: 24,
+        y: 12,
+        w: 50,
+        h: 40,
+        payload: { damage: 18 },
+      },
+      events: [{ frame: 10, name: "play_se", params: { cue: "tail_hit" } }],
+    },
+  };
+
+  const markdownGuide = [
+    "# tool-2d-motion-editor Schema & Coordinate Guide",
+    "",
+    "## Conventions",
+    `- **Coordinate system**: \`${conventions.coordinateSystem.space}\` (${conventions.coordinateSystem.forwardAxis} forward, ${conventions.coordinateSystem.upAxis} up, origin ${conventions.coordinateSystem.origin})`,
+    `- **Angles**: \`${conventions.angleUnit}\``,
+    `- **Bone axis**: ${conventions.boneAxis}`,
+    `- **bindPose**: ${conventions.bindPoseSpace}`,
+    `- **Keyframes**: ${conventions.keyframeSemantics}`,
+    `- **Part pivots**: ${conventions.pivotConvention}`,
+    `- **Mesh offsets**: ${conventions.meshSpace}`,
+    `- **Collision boxes**: ${conventions.boxOffsetConvention}`,
+    "",
+    "## External Format Conversion Checklist",
+    ...conversionChecklist.map((item) => `- ${item}`),
+    "",
+    "## Minimal Runnable Examples",
+    "### upsert_character",
+    "```json",
+    JSON.stringify(examples.upsert_character, null, 2),
+    "```",
+    "### upsert_bone_keyframes",
+    "```json",
+    JSON.stringify(examples.upsert_bone_keyframes, null, 2),
+    "```",
+    "### upsert_mesh_keyframes",
+    "```json",
+    JSON.stringify(examples.upsert_mesh_keyframes, null, 2),
+    "```",
+    "### set_attack_window",
+    "```json",
+    JSON.stringify(examples.set_attack_window, null, 2),
+    "```",
+  ].join("\n");
+
+  return toolSuccess(markdownGuide, {
+    conventions,
+    conversionChecklist,
+    examples,
+  });
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function isFiniteNumber(val: unknown): val is number {
+  return typeof val === "number" && Number.isFinite(val);
+}
+
+const GUIDE_HINT = "Call get_schema_guide for exact format.";
+
+function validatePhases(
+  rawPhases: unknown,
+  prefix: string,
+): { phases: PhaseRange[] } | { error: string } {
+  if (!Array.isArray(rawPhases)) {
+    return { error: `${prefix} must be an array. ${GUIDE_HINT}` };
+  }
+  const phases: PhaseRange[] = [];
+  for (let i = 0; i < rawPhases.length; i++) {
+    const item = rawPhases[i];
+    const itemPath = `${prefix}[${i}]`;
+    if (!isPlainObject(item)) {
+      return { error: `${itemPath} must be an object. ${GUIDE_HINT}` };
+    }
+    if (typeof item.name !== "string" || !item.name.trim()) {
+      return { error: `${itemPath}.name must be a non-empty string. ${GUIDE_HINT}` };
+    }
+    if (!isFiniteNumber(item.startFrame)) {
+      return { error: `${itemPath}.startFrame must be a finite number. ${GUIDE_HINT}` };
+    }
+    if (!isFiniteNumber(item.endFrame)) {
+      return { error: `${itemPath}.endFrame must be a finite number. ${GUIDE_HINT}` };
+    }
+    if (item.label !== undefined && typeof item.label !== "string") {
+      return { error: `${itemPath}.label must be a string. ${GUIDE_HINT}` };
+    }
+    if (item.color !== undefined && typeof item.color !== "string") {
+      return { error: `${itemPath}.color must be a string. ${GUIDE_HINT}` };
+    }
+    phases.push({
+      name: item.name.trim(),
+      ...(typeof item.label === "string" ? { label: item.label } : {}),
+      startFrame: item.startFrame,
+      endFrame: item.endFrame,
+      ...(typeof item.color === "string" ? { color: item.color } : {}),
+    });
+  }
+  return { phases };
+}
+
+function validateBoneTracks(
+  rawTracks: unknown,
+  prefix: string,
+  boneMap: Map<string, BoneSpec>,
+): { boneTracks: Record<string, BoneKeyframe[]> } | { error: string } {
+  if (!isPlainObject(rawTracks)) {
+    return { error: `${prefix} must be an object. ${GUIDE_HINT}` };
+  }
+  const boneTracks: Record<string, BoneKeyframe[]> = {};
+  for (const [boneId, rawTrack] of Object.entries(rawTracks)) {
+    const trackPath = `${prefix}.${boneId}`;
+    if (!Array.isArray(rawTrack)) {
+      return { error: `${trackPath} must be an array. ${GUIDE_HINT}` };
+    }
+    const base = boneMap.get(boneId)?.bindPose ?? DEFAULT_TRANSFORM;
+    const keys: BoneKeyframe[] = [];
+    for (let i = 0; i < rawTrack.length; i++) {
+      const rawKey = rawTrack[i];
+      const keyPath = `${trackPath}[${i}]`;
+      if (!isPlainObject(rawKey)) {
+        return { error: `${keyPath} must be an object. ${GUIDE_HINT}` };
+      }
+      if (!isFiniteNumber(rawKey.frame)) {
+        return { error: `${keyPath}.frame must be a finite number. ${GUIDE_HINT}` };
+      }
+      for (const field of ["x", "y", "rot", "sx", "sy"] as const) {
+        if (rawKey[field] !== undefined && !isFiniteNumber(rawKey[field])) {
+          return { error: `${keyPath}.${field} must be a finite number. ${GUIDE_HINT}` };
+        }
+      }
+      if (rawKey.ease !== undefined && (typeof rawKey.ease !== "string" || !VALID_EASINGS.has(rawKey.ease))) {
+        return {
+          error: `${keyPath}.ease must be one of ${EASINGS.join(", ")}. ${GUIDE_HINT}`,
+        };
+      }
+      if (rawKey._aiEdited !== undefined && typeof rawKey._aiEdited !== "boolean") {
+        return { error: `${keyPath}._aiEdited must be a boolean. ${GUIDE_HINT}` };
+      }
+      keys.push({
+        frame: rawKey.frame,
+        x: isFiniteNumber(rawKey.x) ? rawKey.x : base.x,
+        y: isFiniteNumber(rawKey.y) ? rawKey.y : base.y,
+        rot: isFiniteNumber(rawKey.rot) ? rawKey.rot : base.rot,
+        sx: isFiniteNumber(rawKey.sx) ? rawKey.sx : base.sx,
+        sy: isFiniteNumber(rawKey.sy) ? rawKey.sy : base.sy,
+        ...(typeof rawKey.ease === "string" ? { ease: rawKey.ease as EaseType } : {}),
+        ...(typeof rawKey._aiEdited === "boolean" ? { _aiEdited: rawKey._aiEdited } : {}),
+      });
+    }
+    keys.sort((a, b) => a.frame - b.frame);
+    boneTracks[boneId] = keys;
+  }
+  return { boneTracks };
+}
+
+function validateMeshTracks(
+  rawTracks: unknown,
+  prefix: string,
+): { meshTracks: AnimationSpec["meshTracks"] } | { error: string } {
+  if (!isPlainObject(rawTracks)) {
+    return { error: `${prefix} must be an object. ${GUIDE_HINT}` };
+  }
+  const meshTracks: AnimationSpec["meshTracks"] = {};
+  for (const [slotId, rawTrack] of Object.entries(rawTracks)) {
+    const trackPath = `${prefix}.${slotId}`;
+    if (!Array.isArray(rawTrack)) {
+      return { error: `${trackPath} must be an array. ${GUIDE_HINT}` };
+    }
+    const keys: AnimationSpec["meshTracks"][string] = [];
+    for (let i = 0; i < rawTrack.length; i++) {
+      const rawKey = rawTrack[i];
+      const keyPath = `${trackPath}[${i}]`;
+      if (!isPlainObject(rawKey)) {
+        return { error: `${keyPath} must be an object. ${GUIDE_HINT}` };
+      }
+      if (!isFiniteNumber(rawKey.frame)) {
+        return { error: `${keyPath}.frame must be a finite number. ${GUIDE_HINT}` };
+      }
+      if (rawKey.ease !== undefined && (typeof rawKey.ease !== "string" || !VALID_EASINGS.has(rawKey.ease))) {
+        return {
+          error: `${keyPath}.ease must be one of ${EASINGS.join(", ")}. ${GUIDE_HINT}`,
+        };
+      }
+      if (rawKey._aiEdited !== undefined && typeof rawKey._aiEdited !== "boolean") {
+        return { error: `${keyPath}._aiEdited must be a boolean. ${GUIDE_HINT}` };
+      }
+      if (!Array.isArray(rawKey.offsets)) {
+        return { error: `${keyPath}.offsets must be an array. ${GUIDE_HINT}` };
+      }
+      const offsets: MeshVertexOffset[] = [];
+      for (let j = 0; j < rawKey.offsets.length; j++) {
+        const rawOffset = rawKey.offsets[j];
+        const offPath = `${keyPath}.offsets[${j}]`;
+        if (!isPlainObject(rawOffset)) {
+          return { error: `${offPath} must be an object. ${GUIDE_HINT}` };
+        }
+        for (const field of ["c", "r", "dx", "dy"] as const) {
+          if (!isFiniteNumber(rawOffset[field])) {
+            return { error: `${offPath}.${field} must be a finite number. ${GUIDE_HINT}` };
+          }
+        }
+        offsets.push({
+          c: rawOffset.c as number,
+          r: rawOffset.r as number,
+          dx: rawOffset.dx as number,
+          dy: rawOffset.dy as number,
+        });
+      }
+      keys.push({
+        frame: rawKey.frame,
+        offsets,
+        ...(typeof rawKey.ease === "string" ? { ease: rawKey.ease as EaseType } : {}),
+        ...(typeof rawKey._aiEdited === "boolean" ? { _aiEdited: rawKey._aiEdited } : {}),
+      });
+    }
+    keys.sort((a, b) => a.frame - b.frame);
+    meshTracks[slotId] = keys;
+  }
+  return { meshTracks };
+}
+
+function validateSlotOrderTracks(
+  rawTracks: unknown,
+  prefix: string,
+): { slotOrderTracks: Record<string, SlotOrderKeyframe[]> } | { error: string } {
+  if (!isPlainObject(rawTracks)) {
+    return { error: `${prefix} must be an object. ${GUIDE_HINT}` };
+  }
+  const slotOrderTracks: Record<string, SlotOrderKeyframe[]> = {};
+  for (const [slotId, rawTrack] of Object.entries(rawTracks)) {
+    const trackPath = `${prefix}.${slotId}`;
+    if (!Array.isArray(rawTrack)) {
+      return { error: `${trackPath} must be an array. ${GUIDE_HINT}` };
+    }
+    const keys: SlotOrderKeyframe[] = [];
+    for (let i = 0; i < rawTrack.length; i++) {
+      const rawKey = rawTrack[i];
+      const keyPath = `${trackPath}[${i}]`;
+      if (!isPlainObject(rawKey)) {
+        return { error: `${keyPath} must be an object. ${GUIDE_HINT}` };
+      }
+      if (!isFiniteNumber(rawKey.frame)) {
+        return { error: `${keyPath}.frame must be a finite number. ${GUIDE_HINT}` };
+      }
+      if (!isFiniteNumber(rawKey.zOrder)) {
+        return { error: `${keyPath}.zOrder must be a finite number. ${GUIDE_HINT}` };
+      }
+      if (rawKey.ease !== undefined && (typeof rawKey.ease !== "string" || !VALID_EASINGS.has(rawKey.ease))) {
+        return {
+          error: `${keyPath}.ease must be one of ${EASINGS.join(", ")}. ${GUIDE_HINT}`,
+        };
+      }
+      if (rawKey._aiEdited !== undefined && typeof rawKey._aiEdited !== "boolean") {
+        return { error: `${keyPath}._aiEdited must be a boolean. ${GUIDE_HINT}` };
+      }
+      keys.push({
+        frame: rawKey.frame,
+        zOrder: rawKey.zOrder,
+        ...(typeof rawKey.ease === "string" ? { ease: rawKey.ease as EaseType } : {}),
+        ...(typeof rawKey._aiEdited === "boolean" ? { _aiEdited: rawKey._aiEdited } : {}),
+      });
+    }
+    keys.sort((a, b) => a.frame - b.frame);
+    slotOrderTracks[slotId] = keys;
+  }
+  return { slotOrderTracks };
+}
+
+function validateBoxes(
+  rawBoxes: unknown,
+  prefix: string,
+): { boxes: CollisionBoxTrack[] } | { error: string } {
+  if (!Array.isArray(rawBoxes)) {
+    return { error: `${prefix} must be an array. ${GUIDE_HINT}` };
+  }
+  const boxes: CollisionBoxTrack[] = [];
+  for (let i = 0; i < rawBoxes.length; i++) {
+    const rawBox = rawBoxes[i];
+    const boxPath = `${prefix}[${i}]`;
+    if (!isPlainObject(rawBox)) {
+      return { error: `${boxPath} must be an object. ${GUIDE_HINT}` };
+    }
+    if (typeof rawBox.id !== "string" || !rawBox.id.trim()) {
+      return { error: `${boxPath}.id must be a non-empty string. ${GUIDE_HINT}` };
+    }
+    if (rawBox.type !== "hitbox" && rawBox.type !== "hurtbox") {
+      return { error: `${boxPath}.type must be "hitbox" or "hurtbox". ${GUIDE_HINT}` };
+    }
+    if (typeof rawBox.boneId !== "string" || !rawBox.boneId.trim()) {
+      return { error: `${boxPath}.boneId must be a non-empty string. ${GUIDE_HINT}` };
+    }
+    if (rawBox.payload !== undefined && !isPlainObject(rawBox.payload)) {
+      return { error: `${boxPath}.payload must be an object. ${GUIDE_HINT}` };
+    }
+    if (!Array.isArray(rawBox.keys)) {
+      return { error: `${boxPath}.keys must be an array. ${GUIDE_HINT}` };
+    }
+    const keys: BoxKeyframe[] = [];
+    for (let j = 0; j < rawBox.keys.length; j++) {
+      const rawKey = rawBox.keys[j];
+      const keyPath = `${boxPath}.keys[${j}]`;
+      if (!isPlainObject(rawKey)) {
+        return { error: `${keyPath} must be an object. ${GUIDE_HINT}` };
+      }
+      if (!isFiniteNumber(rawKey.frame)) {
+        return { error: `${keyPath}.frame must be a finite number. ${GUIDE_HINT}` };
+      }
+      if (typeof rawKey.active !== "boolean") {
+        return { error: `${keyPath}.active must be a boolean. ${GUIDE_HINT}` };
+      }
+      for (const field of ["x", "y", "w", "h"] as const) {
+        if (!isFiniteNumber(rawKey[field])) {
+          return { error: `${keyPath}.${field} must be a finite number. ${GUIDE_HINT}` };
+        }
+      }
+      keys.push({
+        frame: rawKey.frame,
+        active: rawKey.active,
+        x: rawKey.x as number,
+        y: rawKey.y as number,
+        w: rawKey.w as number,
+        h: rawKey.h as number,
+      });
+    }
+    keys.sort((a, b) => a.frame - b.frame);
+    boxes.push({
+      id: rawBox.id.trim(),
+      type: rawBox.type,
+      boneId: rawBox.boneId.trim(),
+      ...(isPlainObject(rawBox.payload) ? { payload: rawBox.payload } : {}),
+      keys,
+    });
+  }
+  return { boxes };
+}
+
+function validateEvents(
+  rawEvents: unknown,
+  prefix: string,
+): { events: MotionEvent[] } | { error: string } {
+  if (!Array.isArray(rawEvents)) {
+    return { error: `${prefix} must be an array. ${GUIDE_HINT}` };
+  }
+  const events: MotionEvent[] = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const rawEv = rawEvents[i];
+    const evPath = `${prefix}[${i}]`;
+    if (!isPlainObject(rawEv)) {
+      return { error: `${evPath} must be an object. ${GUIDE_HINT}` };
+    }
+    if (!isFiniteNumber(rawEv.frame)) {
+      return { error: `${evPath}.frame must be a finite number. ${GUIDE_HINT}` };
+    }
+    if (typeof rawEv.name !== "string" || !rawEv.name.trim()) {
+      return { error: `${evPath}.name must be a non-empty string. ${GUIDE_HINT}` };
+    }
+    if (rawEv.params !== undefined && !isPlainObject(rawEv.params)) {
+      return { error: `${evPath}.params must be an object. ${GUIDE_HINT}` };
+    }
+    events.push({
+      frame: rawEv.frame,
+      name: rawEv.name.trim(),
+      ...(isPlainObject(rawEv.params) ? { params: rawEv.params } : {}),
+    });
+  }
+  events.sort((a, b) => a.frame - b.frame);
+  return { events };
+}
+
+function validateAndNormalizeAnimationInput(
+  animName: string,
+  rawAnim: unknown,
+  boneMap: Map<string, BoneSpec>,
+): { animation: AnimationSpec } | { error: string } {
+  const prefix = `animations.${animName}`;
+  if (!isPlainObject(rawAnim)) {
+    return { error: `${prefix} must be an object. ${GUIDE_HINT}` };
+  }
+
+  let durationFrames = 36;
+  if (rawAnim.durationFrames !== undefined) {
+    if (!isFiniteNumber(rawAnim.durationFrames) || rawAnim.durationFrames <= 0) {
+      return {
+        error: `${prefix}.durationFrames must be a positive finite number. ${GUIDE_HINT}`,
+      };
+    }
+    durationFrames = rawAnim.durationFrames;
+  }
+
+  let loop = false;
+  if (rawAnim.loop !== undefined) {
+    if (typeof rawAnim.loop !== "boolean") {
+      return { error: `${prefix}.loop must be a boolean. ${GUIDE_HINT}` };
+    }
+    loop = rawAnim.loop;
+  }
+
+  let phases: PhaseRange[] = [];
+  if (rawAnim.phases !== undefined) {
+    const res = validatePhases(rawAnim.phases, `${prefix}.phases`);
+    if ("error" in res) return res;
+    phases = res.phases;
+  }
+
+  let boneTracks: Record<string, BoneKeyframe[]> = {};
+  if (rawAnim.boneTracks !== undefined) {
+    const res = validateBoneTracks(rawAnim.boneTracks, `${prefix}.boneTracks`, boneMap);
+    if ("error" in res) return res;
+    boneTracks = res.boneTracks;
+  }
+
+  let meshTracks: AnimationSpec["meshTracks"] = {};
+  if (rawAnim.meshTracks !== undefined) {
+    const res = validateMeshTracks(rawAnim.meshTracks, `${prefix}.meshTracks`);
+    if ("error" in res) return res;
+    meshTracks = res.meshTracks;
+  }
+
+  let slotOrderTracks: Record<string, SlotOrderKeyframe[]> = {};
+  if (rawAnim.slotOrderTracks !== undefined) {
+    const res = validateSlotOrderTracks(
+      rawAnim.slotOrderTracks,
+      `${prefix}.slotOrderTracks`,
+    );
+    if ("error" in res) return res;
+    slotOrderTracks = res.slotOrderTracks;
+  }
+
+  let boxes: CollisionBoxTrack[] = [];
+  if (rawAnim.boxes !== undefined) {
+    const res = validateBoxes(rawAnim.boxes, `${prefix}.boxes`);
+    if ("error" in res) return res;
+    boxes = res.boxes;
+  }
+
+  let events: MotionEvent[] = [];
+  if (rawAnim.events !== undefined) {
+    const res = validateEvents(rawAnim.events, `${prefix}.events`);
+    if ("error" in res) return res;
+    events = res.events;
+  }
+
+  return {
+    animation: {
+      durationFrames,
+      loop,
+      phases,
+      boneTracks,
+      meshTracks,
+      slotOrderTracks,
+      boxes,
+      events,
+    },
+  };
+}
+
 async function handleUpsertCharacter(
   env: Env,
   args: Record<string, unknown>,
@@ -537,6 +1510,7 @@ async function handleUpsertCharacter(
   }
 
   const bones: BoneSpec[] = [];
+  const seenBoneIds = new Set<string>();
   for (const rawBone of args.bones) {
     if (!rawBone || typeof rawBone !== "object" || Array.isArray(rawBone)) {
       return toolError("Each item in bones must be an object.");
@@ -546,6 +1520,11 @@ async function handleUpsertCharacter(
     if (!boneId) {
       return toolError("Each bone must include a non-empty string id.");
     }
+    if (seenBoneIds.has(boneId)) {
+      return toolError(`Duplicate bone id "${boneId}" in bones.`);
+    }
+    seenBoneIds.add(boneId);
+
     const rawPose =
       b.bindPose && typeof b.bindPose === "object" && !Array.isArray(b.bindPose)
         ? (b.bindPose as Record<string, unknown>)
@@ -668,16 +1647,104 @@ async function handleUpsertCharacter(
     }
   }
 
-  let animations: Record<string, AnimationSpec> = {};
+  const boneMap = new Map(bones.map((b) => [b.id, b]));
+  const animations: Record<string, AnimationSpec> = {};
   if (args.animations !== undefined) {
-    if (
-      !args.animations ||
-      typeof args.animations !== "object" ||
-      Array.isArray(args.animations)
-    ) {
-      return toolError("animations must be an object map when provided.");
+    if (!isPlainObject(args.animations)) {
+      return toolError(
+        `animations must be an object map when provided. ${GUIDE_HINT}`,
+      );
     }
-    animations = args.animations as Record<string, AnimationSpec>;
+    for (const [animName, rawAnim] of Object.entries(args.animations)) {
+      if (!animName.trim()) {
+        return toolError(
+          `Animation names in animations must be non-empty strings. ${GUIDE_HINT}`,
+        );
+      }
+      const validated = validateAndNormalizeAnimationInput(
+        animName,
+        rawAnim,
+        boneMap,
+      );
+      if ("error" in validated) {
+        return toolError(validated.error);
+      }
+      animations[animName] = validated.animation;
+    }
+  }
+
+  const warnings: string[] = [];
+  const slotIds = new Set(slots.map((s) => s.id));
+  const partKeys = new Set(Object.keys(parts));
+  for (const part of Object.values(parts)) {
+    partKeys.add(part.id);
+  }
+
+  for (const bone of bones) {
+    if (bone.parentId === bone.id) {
+      warnings.push(`Bone "${bone.id}" references itself as parentId.`);
+    } else if (bone.parentId && !boneMap.has(bone.parentId)) {
+      warnings.push(
+        `Bone "${bone.id}" references missing parentId "${bone.parentId}".`,
+      );
+    }
+  }
+
+  for (const slot of slots) {
+    if (!boneMap.has(slot.boneId)) {
+      warnings.push(
+        `Slot "${slot.id}" references missing boneId "${slot.boneId}".`,
+      );
+    }
+    if (!partKeys.has(slot.partId)) {
+      warnings.push(
+        `Slot "${slot.id}" references missing partId "${slot.partId}".`,
+      );
+    }
+  }
+
+  for (const [key, part] of Object.entries(parts)) {
+    if (part.pivotX < 0 || part.pivotX > 1) {
+      warnings.push(
+        `Part "${key}" has pivotX=${part.pivotX} outside [0.0, 1.0] (normalized 0.0-1.0, not pixels).`,
+      );
+    }
+    if (part.pivotY < 0 || part.pivotY > 1) {
+      warnings.push(
+        `Part "${key}" has pivotY=${part.pivotY} outside [0.0, 1.0] (normalized 0.0-1.0, not pixels).`,
+      );
+    }
+  }
+
+  for (const [animName, anim] of Object.entries(animations)) {
+    for (const boneId of Object.keys(anim.boneTracks)) {
+      if (!boneMap.has(boneId)) {
+        warnings.push(
+          `Animation "${animName}" boneTracks references missing boneId "${boneId}".`,
+        );
+      }
+    }
+    for (const slotId of Object.keys(anim.meshTracks)) {
+      if (!slotIds.has(slotId)) {
+        warnings.push(
+          `Animation "${animName}" meshTracks references missing slotId "${slotId}".`,
+        );
+      }
+    }
+    for (const slotId of Object.keys(anim.slotOrderTracks)) {
+      if (!slotIds.has(slotId)) {
+        warnings.push(
+          `Animation "${animName}" slotOrderTracks references missing slotId "${slotId}".`,
+        );
+      }
+    }
+    for (const box of anim.boxes) {
+      if (!boneMap.has(box.boneId)) {
+        warnings.push(
+          `Animation "${animName}" box "${box.id}" references missing boneId "${box.boneId}".`,
+        );
+      }
+    }
   }
 
   const facing: FacingDirection = args.facing === "left" ? "left" : "right";
@@ -713,9 +1780,13 @@ async function handleUpsertCharacter(
   });
   const animationNames = Object.keys(saved.animations ?? {});
   const partCount = Object.keys(saved.parts ?? {}).length;
+  const warningText =
+    warnings.length > 0
+      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
+      : "";
 
   return toolSuccess(
-    `Upserted character "${saved.name}" (${saved.id}): ${saved.bones.length} bone(s), ${saved.slots.length} slot(s), ${partCount} part(s), ${animationNames.length} animation(s).`,
+    `Upserted character "${saved.name}" (${saved.id}): ${saved.bones.length} bone(s), ${saved.slots.length} slot(s), ${partCount} part(s), ${animationNames.length} animation(s).${warningText}`,
     {
       characterId: saved.id,
       name: saved.name,
@@ -724,6 +1795,7 @@ async function handleUpsertCharacter(
       slotCount: saved.slots.length,
       partCount,
       animationNames,
+      warnings,
     },
   );
 }
@@ -1590,6 +2662,8 @@ async function dispatchToolCall(
   switch (name) {
     case "list_characters":
       return handleListCharacters(env);
+    case "get_schema_guide":
+      return handleGetSchemaGuide();
     case "upsert_character":
       return handleUpsertCharacter(env, args);
     case "get_character_rig":
@@ -1660,6 +2734,7 @@ export async function handleMcpRequest(
           name: "tool-2d-motion-editor-mcp",
           version: "0.1.0",
         },
+        instructions: MCP_INSTRUCTIONS,
       },
       corsHeaders,
     );
