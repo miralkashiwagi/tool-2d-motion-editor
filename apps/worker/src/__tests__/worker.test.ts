@@ -2834,4 +2834,208 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(warnings.some((w) => w.includes("ghost_slot"))).toBe(true);
     expect(warnRes.result.content[0]?.text).toContain("Warnings (");
   });
+
+  it("allows omitting animations in upsert_character and creates target animation via set_attack_window", async () => {
+    const env = createTestEnv();
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    const createRes = await callMcp("upsert_character", {
+      id: "no_dummy_anim_char",
+      name: "No Dummy Anim",
+      bones: [{ id: "root", role: "root", parentId: null, length: 0 }],
+    });
+    expect(createRes.result.isError).not.toBe(true);
+    expect(createRes.result.structuredContent?.animationNames).toEqual([]);
+
+    const attackRes = await callMcp("set_attack_window", {
+      characterId: "no_dummy_anim_char",
+      animationName: "slash_main",
+      durationFrames: 24,
+      hitbox: {
+        boneId: "root",
+        startFrame: 4,
+        endFrame: 10,
+        x: 30,
+        y: 20,
+        w: 40,
+        h: 30,
+      },
+    });
+    expect(attackRes.result.isError).not.toBe(true);
+
+    const getCharRes = await callWorker(env, "/api/characters/no_dummy_anim_char");
+    expect(getCharRes.status).toBe(200);
+    const charJson = (await getCharRes.json()) as { character: CharacterSpec };
+    expect(Object.keys(charJson.character.animations ?? {})).toEqual([
+      "slash_main",
+    ]);
+  });
+
+  it("auto-attaches inline SVG/Data URI part.src in upsert_character and strips part.src", async () => {
+    const events: SyncChangeEvent[] = [];
+    const mockStub = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === "/broadcast" && req.method === "POST") {
+          events.push((await req.json()) as SyncChangeEvent);
+          return new Response(JSON.stringify({ ok: true, delivered: 1 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    } as unknown as DurableObjectStub;
+
+    const env: Env = {
+      ...createTestEnv(),
+      SYNC_HUB: {
+        idFromName: (name: string) => name as unknown as DurableObjectId,
+        get: () => mockStub,
+      } as unknown as DurableObjectNamespace,
+    };
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    const svgBase64Src = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>';
+    const svgUtf8Src = '<svg xmlns="http://www.w3.org/2000/svg"><circle cx="8" cy="8" r="6"/></svg>';
+    const svgRawSrc = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L12 12"/></svg>';
+
+    const res = await callMcp("upsert_character", {
+      id: "inline_svg_char",
+      name: "Inline SVG Char",
+      bones: [{ id: "root", role: "root", parentId: null, length: 0 }],
+      parts: {
+        part_b64: {
+          w: 32,
+          h: 32,
+          src: `data:image/svg+xml;base64,${Buffer.from(svgBase64Src, "utf8").toString("base64")}`,
+        },
+        part_utf8: {
+          w: 32,
+          h: 32,
+          src: `data:image/svg+xml;utf8,${encodeURIComponent(svgUtf8Src)}`,
+        },
+        part_raw: {
+          w: 32,
+          h: 32,
+          src: svgRawSrc,
+        },
+      },
+    });
+
+    expect(res.result.isError).not.toBe(true);
+    expect(res.result.structuredContent?.warnings).toEqual([]);
+
+    const rigRes = await callMcp("get_character_rig", {
+      characterId: "inline_svg_char",
+    });
+    const rigParts = rigRes.result.structuredContent?.parts as Record<
+      string,
+      { r2Key?: string; src?: string }
+    >;
+
+    for (const [partId, expectedSvg] of [
+      ["part_b64", svgBase64Src],
+      ["part_utf8", svgUtf8Src],
+      ["part_raw", svgRawSrc],
+    ] as const) {
+      const part = rigParts[partId];
+      expect(part.r2Key).toBeTruthy();
+      expect(part.src).toBeUndefined();
+
+      const assetRes = await callWorker(env, `/api/assets/${part.r2Key}`);
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get("Content-Type")).toBe("image/svg+xml");
+      expect(await assetRes.text()).toBe(expectedSvg);
+    }
+
+    expect(events.filter((e) => e.type === "asset.updated")).toHaveLength(3);
+    expect(events[events.length - 1]).toMatchObject({
+      type: "character.updated",
+      characterId: "inline_svg_char",
+      source: "ai",
+    });
+  });
+
+  it("includes no-dummy-animation and upload_part_asset guidance in get_schema_guide", async () => {
+    const env = createTestEnv();
+    const res = await callWorker(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "get_schema_guide", arguments: {} },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      result: {
+        content: Array<{ type: string; text: string }>;
+        structuredContent?: {
+          conventions?: {
+            animationCreation?: string;
+            partAssets?: string;
+            editingWorkflow?: string[];
+          };
+        };
+      };
+    };
+
+    const text = json.result.content[0]?.text ?? "";
+    expect(text).toContain("placeholder_idle");
+    expect(text).toContain("upload_part_asset");
+    expect(json.result.structuredContent?.conventions?.animationCreation).toContain(
+      "placeholder_idle",
+    );
+    expect(json.result.structuredContent?.conventions?.partAssets).toContain(
+      "upload_part_asset",
+    );
+    expect(json.result.structuredContent?.conventions?.editingWorkflow).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("upload_part_asset"),
+      ]),
+    );
+  });
 });

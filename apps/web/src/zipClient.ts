@@ -230,16 +230,38 @@ export async function importCharacterZip(file: File): Promise<ZipImportOutcome> 
   };
 }
 
+export function resolvePartSrcToImageUrl(src: string): string | null {
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (/^data:image\//i.test(trimmed)) return trimmed;
+  if (
+    trimmed.startsWith("<svg") ||
+    (trimmed.startsWith("<?xml") && trimmed.includes("<svg"))
+  ) {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmed)}`;
+  }
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
+
 export async function loadCharacterImagesFromWorker(
   ch: CharacterSpec,
 ): Promise<number> {
   let loaded = 0;
   const tasks = Object.entries(ch.parts ?? {}).map(async ([partId, part]) => {
     const id = part.id || partId;
-    if (getPartImage(ch.id, id) || !part.r2Key) return;
-    const objectUrl = await fetchAssetObjectUrl(part.r2Key);
-    if (!objectUrl) return;
-    const img = await loadImageElement(objectUrl);
+    if (getPartImage(ch.id, id)) return;
+
+    let url: string | null = null;
+    if (part.r2Key) {
+      url = await fetchAssetObjectUrl(part.r2Key);
+    }
+    if (!url && part.src) {
+      url = resolvePartSrcToImageUrl(part.src);
+    }
+    if (!url) return;
+
+    const img = await loadImageElement(url);
     if (img) {
       setPartImage(ch.id, id, img);
       fillDimensionsFromImage(part, img);

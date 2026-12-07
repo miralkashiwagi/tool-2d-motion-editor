@@ -65,6 +65,8 @@ const MCP_INSTRUCTIONS = [
   "- Part pivots: pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with image top-left origin (pivotX=0 left / 1 right, pivotY=0 top / 1 bottom).",
   "- Mesh deformation: meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
   "- Hitboxes/Hurtboxes: boxes and set_attack_window x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
+  "- Animations: When creating a new character, upsert_character.animations is optional (may be omitted). Do NOT register dummy/placeholder animations such as placeholder_idle; only register animations the user requested. set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create a new animation if animationName does not exist.",
+  "- Part images: Register part images via upload_part_asset (if inline SVG or data:image/... is passed to upsert_character parts[id].src, it is automatically stored as an asset with r2Key).",
   "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
 ].join("\n");
 
@@ -316,7 +318,7 @@ const MCP_TOOLS = [
   {
     name: "upsert_character",
     description:
-      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. When updating an existing character, omitting animations preserves existing animations stored on the server.",
+      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. When creating a new character, omit animations rather than adding dummy/placeholder animations (like placeholder_idle) and create target animations directly via set_attack_window / upsert_bone_keyframes / upsert_mesh_keyframes. When updating an existing character, omitting animations preserves existing animations stored on the server. Inline data:image/... or raw <svg> in parts[id].src is automatically saved as an asset (or use upload_part_asset).",
     inputSchema: {
       type: "object",
       properties: {
@@ -448,7 +450,8 @@ const MCP_TOOLS = [
               },
               src: {
                 type: "string",
-                description: "Optional image URL or legacy relative path",
+                description:
+                  "Optional image URL, legacy relative path, or inline data:image/... / raw <svg> markup. Using upload_part_asset is recommended; if an inline data:image/... URI or raw <svg> is passed here, it is automatically stored as an asset and assigned an r2Key.",
               },
               r2Key: {
                 type: "string",
@@ -489,7 +492,7 @@ const MCP_TOOLS = [
         animations: {
           type: "object",
           description:
-            "Optional object map of animationName -> AnimationSpec. Validated strictly; if omitted on update, existing animations are preserved.",
+            "Optional object map of animationName -> AnimationSpec. May be omitted on creation—do NOT add dummy/placeholder animations like placeholder_idle; include only requested animations or create them directly with set_attack_window / upsert_bone_keyframes / upsert_mesh_keyframes. Validated strictly; if omitted on update, existing animations are preserved.",
           additionalProperties: ANIMATION_SPEC_SCHEMA,
         },
       },
@@ -912,11 +915,15 @@ function handleGetSchemaGuide(): McpToolResult {
       "meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
     boxOffsetConvention:
       "boxes and set_attack_window (x, y, w, h) are y-up offsets from target boneId world position (rotation not applied), center-based w/h. startFrame..endFrame are inclusive.",
+    animationCreation:
+      "When creating a new character, omit upsert_character.animations unless registering requested animations. Do NOT create dummy/placeholder animations (such as placeholder_idle); set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes create missing animations directly.",
+    partAssets:
+      "Use upload_part_asset to attach part images (SVG or base64 PNG/WebP/JPEG/GIF). Inline data:image/... URIs or raw <svg> passed in upsert_character parts[id].src are automatically stored as assets with r2Key.",
     editingWorkflow: [
       "get_schema_guide (before converting/registering)",
       "get_character_rig / get_animation (when inspecting existing data)",
       "create_snapshot (before modifying existing animations)",
-      "upsert_character / upsert_bone_keyframes / upsert_mesh_keyframes / set_attack_window",
+      "upsert_character / upload_part_asset / upsert_bone_keyframes / upsert_mesh_keyframes / set_attack_window",
     ],
   };
 
@@ -1060,6 +1067,9 @@ function handleGetSchemaGuide(): McpToolResult {
     `- **Part pivots**: ${conventions.pivotConvention}`,
     `- **Mesh offsets**: ${conventions.meshSpace}`,
     `- **Collision boxes**: ${conventions.boxOffsetConvention}`,
+    `- **Animation creation**: ${conventions.animationCreation}`,
+    `- **Part assets**: ${conventions.partAssets}`,
+    `- **Workflow**: ${conventions.editingWorkflow.join(" -> ")}`,
     "",
     "## External Format Conversion Checklist",
     ...conversionChecklist.map((item) => `- ${item}`),
@@ -1496,6 +1506,54 @@ function validateAndNormalizeAnimationInput(
   };
 }
 
+function parseInlinePartImageSrc(
+  src: string,
+): { bytes: Uint8Array; contentType: string } | { error: string } | null {
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+
+  const base64Match = trimmed.match(
+    /^data:(image\/[^;,]+)(?:;[^,]*)?;base64,([\s\S]+)$/i,
+  );
+  if (base64Match) {
+    const contentType = base64Match[1].trim().toLowerCase();
+    const decoded = decodeBase64ToBytes(base64Match[2]);
+    if (!decoded) {
+      return { error: `Invalid base64 payload in inline ${contentType} data URI.` };
+    }
+    return { bytes: decoded, contentType };
+  }
+
+  const svgDataUriMatch = trimmed.match(
+    /^data:image\/svg\+xml(?:;[^,]*)?,([\s\S]*)$/i,
+  );
+  if (svgDataUriMatch) {
+    const rawPayload = svgDataUriMatch[1];
+    let decodedText: string;
+    try {
+      decodedText = decodeURIComponent(rawPayload);
+    } catch {
+      decodedText = rawPayload;
+    }
+    return {
+      bytes: new TextEncoder().encode(decodedText),
+      contentType: "image/svg+xml",
+    };
+  }
+
+  if (
+    trimmed.startsWith("<svg") ||
+    (trimmed.startsWith("<?xml") && trimmed.includes("<svg"))
+  ) {
+    return {
+      bytes: new TextEncoder().encode(trimmed),
+      contentType: "image/svg+xml",
+    };
+  }
+
+  return null;
+}
+
 async function handleUpsertCharacter(
   env: Env,
   args: Record<string, unknown>,
@@ -1598,6 +1656,12 @@ async function handleUpsertCharacter(
     }
   }
 
+  const warnings: string[] = [];
+  const inlinePartAssets: Array<{
+    partId: string;
+    bytes: Uint8Array;
+    contentType: string;
+  }> = [];
   const parts: Record<string, PartSpec> = {};
   if (args.parts !== undefined) {
     if (
@@ -1616,12 +1680,30 @@ async function handleUpsertCharacter(
       const p = rawPart as Record<string, unknown>;
       const partId =
         typeof p.id === "string" && p.id.trim() ? p.id.trim() : key;
+      const hasR2Key = typeof p.r2Key === "string" && p.r2Key.trim().length > 0;
+      let partSrc: string | undefined =
+        typeof p.src === "string" ? p.src : undefined;
+      if (!hasR2Key && typeof p.src === "string") {
+        const inlineAsset = parseInlinePartImageSrc(p.src);
+        if (inlineAsset) {
+          partSrc = undefined;
+          if ("error" in inlineAsset) {
+            warnings.push(`Part "${key}" inline src skipped: ${inlineAsset.error}`);
+          } else {
+            inlinePartAssets.push({
+              partId: key,
+              bytes: inlineAsset.bytes,
+              contentType: inlineAsset.contentType,
+            });
+          }
+        }
+      }
       parts[key] = {
         id: partId,
         name:
           typeof p.name === "string" && p.name.trim() ? p.name.trim() : partId,
         ...(typeof p.file === "string" ? { file: p.file } : {}),
-        ...(typeof p.src === "string" ? { src: p.src } : {}),
+        ...(partSrc !== undefined ? { src: partSrc } : {}),
         ...(typeof p.r2Key === "string" ? { r2Key: p.r2Key } : {}),
         ...(typeof p.kind === "string" ? { kind: p.kind } : {}),
         w: typeof p.w === "number" && Number.isFinite(p.w) ? p.w : 64,
@@ -1673,7 +1755,6 @@ async function handleUpsertCharacter(
     }
   }
 
-  const warnings: string[] = [];
   const slotIds = new Set(slots.map((s) => s.id));
   const partKeys = new Set(Object.keys(parts));
   for (const part of Object.values(parts)) {
@@ -1771,7 +1852,40 @@ async function handleUpsertCharacter(
     animations,
   };
 
-  const saved = await upsertCharacter(env, spec);
+  let saved = await upsertCharacter(env, spec);
+  if (inlinePartAssets.length > 0) {
+    const maxBytes = resolveMaxMcpAssetBytes(env);
+    const updatedAt = new Date().toISOString();
+    for (const asset of inlinePartAssets) {
+      try {
+        const attached = await attachPartAsset(env, {
+          characterId: saved.id,
+          partId: asset.partId,
+          body: asset.bytes,
+          contentType: asset.contentType,
+          maxBytes,
+        });
+        await notifySyncHub(env, {
+          type: "asset.updated",
+          assetKey: attached.r2Key,
+          updatedAt,
+          source: "ai",
+        });
+      } catch (err) {
+        if (err instanceof StorageError) {
+          warnings.push(
+            `Part "${asset.partId}" inline asset upload skipped: ${err.message}`,
+          );
+        } else {
+          throw err;
+        }
+      }
+    }
+    const refreshed = await getCharacter(env, saved.id);
+    if (refreshed) {
+      saved = refreshed;
+    }
+  }
   await notifySyncHub(env, {
     type: "character.updated",
     characterId: saved.id,
