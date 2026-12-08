@@ -4,7 +4,6 @@ import { getAnim, getChar, getState } from "./store";
 import {
   computeAnimationCharacterBounds,
   getPhaseNamesAtFrame,
-  getViewportCssSize,
   renderAnimationFrameToContext,
   type CharacterBounds,
 } from "./viewport";
@@ -13,6 +12,14 @@ export { getPhaseNamesAtFrame };
 
 export const VIDEO_EXPORT_WIDTH = 640;
 export const VIDEO_EXPORT_HEIGHT = 480;
+export const CONTACT_SHEET_CELL_WIDTH = 360;
+export const CONTACT_SHEET_CELL_HEIGHT = 270;
+export const CONTACT_SHEET_AUTO_FIT_PADDING = {
+  left: 20,
+  right: 20,
+  top: 36,
+  bottom: 20,
+} as const;
 
 export function computeAutoFitCamera(
   bounds: CharacterBounds | null,
@@ -555,8 +562,8 @@ export function downloadContactSheetPng(maxFrames?: number): void {
   const cols = selectContactSheetColumns(frames.length);
   const rows = Math.ceil(frames.length / cols);
   const headerHeight = 42;
-  const cellW = 360;
-  const cellH = 270;
+  const cellW = CONTACT_SHEET_CELL_WIDTH;
+  const cellH = CONTACT_SHEET_CELL_HEIGHT;
   const sheetW = cols * cellW;
   const sheetH = headerHeight + rows * cellH;
 
@@ -587,13 +594,12 @@ export function downloadContactSheetPng(maxFrames?: number): void {
   ctx.textBaseline = "middle";
   ctx.fillText(headerText, 14, headerHeight / 2, sheetW - 28);
 
-  const vpSize = getViewportCssSize();
-  const scaleRatio = vpSize
-    ? Math.min(cellW / vpSize.width, cellH / vpSize.height)
-    : Math.min(cellW / 800, cellH / 600);
-  const cellZoom = state.zoom * scaleRatio;
-  const cellPanX = state.pan.x * scaleRatio;
-  const cellPanY = state.pan.y * scaleRatio;
+  const bounds = computeAnimationCharacterBounds(ch, anim);
+  const {
+    zoom: cellZoom,
+    panX: cellPanX,
+    panY: cellPanY,
+  } = computeAutoFitCamera(bounds, cellW, cellH, CONTACT_SHEET_AUTO_FIT_PADDING);
 
   for (let i = 0; i < frames.length; i++) {
     const col = i % cols;

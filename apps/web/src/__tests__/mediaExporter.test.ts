@@ -1,6 +1,9 @@
 import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CONTACT_SHEET_AUTO_FIT_PADDING,
+  CONTACT_SHEET_CELL_HEIGHT,
+  CONTACT_SHEET_CELL_WIDTH,
   VIDEO_EXPORT_HEIGHT,
   VIDEO_EXPORT_WIDTH,
   computeAutoFitCamera,
@@ -656,6 +659,52 @@ describe("computeAutoFitCamera", () => {
         expect(cx).toBeLessThanOrEqual(VIDEO_EXPORT_WIDTH - right + 1e-6);
         expect(cy).toBeGreaterThanOrEqual(top - 1e-6);
         expect(cy).toBeLessThanOrEqual(VIDEO_EXPORT_HEIGHT - bottom + 1e-6);
+      }
+    }
+  });
+
+  it("fits arbitrary bounds inside contact sheet cell bounds [20, 340] x [36, 250] with CONTACT_SHEET_AUTO_FIT_PADDING", () => {
+    expect(CONTACT_SHEET_CELL_WIDTH).toBe(360);
+    expect(CONTACT_SHEET_CELL_HEIGHT).toBe(270);
+    expect(CONTACT_SHEET_AUTO_FIT_PADDING).toEqual({
+      left: 20,
+      right: 20,
+      top: 36,
+      bottom: 20,
+    });
+
+    const cases = [
+      { name: "wide movement", minX: -120, minY: -90, maxX: 820, maxY: 30 },
+      { name: "tall jump", minX: -40, minY: -950, maxX: 60, maxY: 20 },
+      { name: "negative biased", minX: -1400, minY: -800, maxX: -600, maxY: -300 },
+      { name: "small sprite", minX: -15, minY: -20, maxX: 15, maxY: 20 },
+    ];
+
+    for (const c of cases) {
+      const { zoom, panX, panY } = computeAutoFitCamera(
+        c,
+        CONTACT_SHEET_CELL_WIDTH,
+        CONTACT_SHEET_CELL_HEIGHT,
+        CONTACT_SHEET_AUTO_FIT_PADDING,
+      );
+
+      expect(zoom).toBeGreaterThanOrEqual(0.05);
+      expect(zoom).toBeLessThanOrEqual(4);
+
+      const corners = [
+        { x: c.minX, y: c.minY },
+        { x: c.maxX, y: c.minY },
+        { x: c.minX, y: c.maxY },
+        { x: c.maxX, y: c.maxY },
+      ];
+
+      for (const corner of corners) {
+        const cx = CONTACT_SHEET_CELL_WIDTH * 0.5 + panX + corner.x * zoom;
+        const cy = CONTACT_SHEET_CELL_HEIGHT * 0.72 + panY + corner.y * zoom;
+        expect(cx).toBeGreaterThanOrEqual(20 - 1e-6);
+        expect(cx).toBeLessThanOrEqual(340 + 1e-6);
+        expect(cy).toBeGreaterThanOrEqual(36 - 1e-6);
+        expect(cy).toBeLessThanOrEqual(250 + 1e-6);
       }
     }
   });
