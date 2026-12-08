@@ -2,12 +2,52 @@ import type { AnimationSpec } from "@motion-editor/shared";
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { getAnim, getChar, getState } from "./store";
 import {
+  computeAnimationCharacterBounds,
   getPhaseNamesAtFrame,
   getViewportCssSize,
   renderAnimationFrameToContext,
+  type CharacterBounds,
 } from "./viewport";
 
 export { getPhaseNamesAtFrame };
+
+export const VIDEO_EXPORT_WIDTH = 640;
+export const VIDEO_EXPORT_HEIGHT = 480;
+
+export function computeAutoFitCamera(
+  bounds: CharacterBounds | null,
+  width: number,
+  height: number,
+  padding: { left?: number; right?: number; top?: number; bottom?: number } = {},
+): { zoom: number; panX: number; panY: number } {
+  if (!bounds) {
+    return { zoom: 1, panX: 0, panY: 0 };
+  }
+
+  const left = padding.left ?? 32;
+  const right = padding.right ?? 32;
+  const top = padding.top ?? 48;
+  const bottom = padding.bottom ?? 32;
+
+  const availW = Math.max(1, width - left - right);
+  const availH = Math.max(1, height - top - bottom);
+  const boundsW = Math.max(1, bounds.maxX - bounds.minX);
+  const boundsH = Math.max(1, bounds.maxY - bounds.minY);
+  const zoom = Math.max(
+    0.05,
+    Math.min(4, Math.min(availW / boundsW, availH / boundsH)),
+  );
+
+  const centerX = (bounds.minX + bounds.maxX) * 0.5;
+  const centerY = (bounds.minY + bounds.maxY) * 0.5;
+  const targetCx = left + availW * 0.5;
+  const targetCy = top + availH * 0.5;
+
+  const panX = targetCx - width * 0.5 - centerX * zoom;
+  const panY = targetCy - height * 0.72 - centerY * zoom;
+
+  return { zoom, panX, panY };
+}
 
 const VIDEO_MIME_CANDIDATES: ReadonlyArray<{
   mimeType: string;
@@ -151,12 +191,6 @@ export function selectContactSheetFrames(
     thinned.push(sorted[idx]);
   }
   return thinned;
-}
-
-function clampEven(value: number, min: number, max: number): number {
-  const clamped = Math.max(min, Math.min(max, Math.round(value)));
-  if (clamped % 2 === 0) return clamped;
-  return clamped - 1 >= min ? clamped - 1 : clamped + 1;
 }
 
 function triggerDownloadUrl(url: string, filename: string, revokeAfterMs?: number): void {
@@ -451,15 +485,13 @@ export async function downloadAnimationVideo(options?: {
     throw new Error("2D Canvas コンテキストの初期化に失敗しました。");
   }
 
-  const vpSize = getViewportCssSize();
-  const width = vpSize ? clampEven(vpSize.width, 640, 1280) : 800;
-  const height = vpSize ? clampEven(vpSize.height, 480, 720) : 600;
+  const width = VIDEO_EXPORT_WIDTH;
+  const height = VIDEO_EXPORT_HEIGHT;
   canvas.width = width;
   canvas.height = height;
 
-  const zoom = state.zoom;
-  const panX = state.pan.x;
-  const panY = state.pan.y;
+  const bounds = computeAnimationCharacterBounds(ch, anim);
+  const { zoom, panX, panY } = computeAutoFitCamera(bounds, width, height);
   const fps = Math.max(1, Number(ch.fps) || 60);
 
   const renderFrame = (frame: number) => {

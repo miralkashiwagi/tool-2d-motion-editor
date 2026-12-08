@@ -720,6 +720,97 @@ export interface RenderFrameOptions {
   compactOverlay?: boolean;
 }
 
+export interface CharacterBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export function computeAnimationCharacterBounds(
+  ch: CharacterSpec,
+  anim: AnimationSpec,
+): CharacterBounds | null {
+  const totalFrames = Math.max(1, Math.floor(Number(anim.durationFrames) || 1));
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const expand = (x: number, y: number): void => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+
+  for (let frame = 0; frame < totalFrames; frame++) {
+    const { world, dir } = computeWorldBones(ch, anim, frame);
+
+    for (const wb of world.values()) {
+      expand(wb.x * dir, -wb.y);
+    }
+
+    const sortedSlots = getSortedSlotsAtFrame(ch, anim, frame).filter(
+      (s) => s.visible !== false,
+    );
+
+    for (const slot of sortedSlots) {
+      const part = ch.parts[slot.partId];
+      const wb = world.get(slot.boneId);
+      if (!part || !wb) continue;
+
+      const w = part.w || 60;
+      const h = part.h || 80;
+      const px = (part.pivotX ?? 0.5) * w;
+      const py = (part.pivotY ?? 0.5) * h;
+      const cols = Math.max(2, part.meshCols || 4);
+      const rows = Math.max(2, part.meshRows || 4);
+      const meshOffsets = sampleMeshTrack(
+        anim.meshTracks?.[slot.id],
+        frame,
+        part.meshCols || 4,
+        part.meshRows || 4,
+      );
+
+      const offsetMap = new Map<string, MeshVertexOffset>();
+      for (const offset of meshOffsets) {
+        offsetMap.set(`${offset.c}_${offset.r}`, offset);
+      }
+
+      const posX = wb.x * dir;
+      const posY = -wb.y;
+      const rad = (-wb.rot * dir * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const scaleX = wb.sx * dir;
+      const scaleY = wb.sy;
+
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const hit = offsetMap.get(`${c}_${r}`);
+          const dx = hit ? hit.dx : 0;
+          const dy = hit ? hit.dy : 0;
+          const lx = (c / (cols - 1)) * w - px + dx;
+          const ly = (r / (rows - 1)) * h - py + dy;
+          const ux = lx * scaleX;
+          const uy = ly * scaleY;
+          const sx = posX + ux * cos - uy * sin;
+          const sy = posY + ux * sin + uy * cos;
+          expand(sx, sy);
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    return null;
+  }
+
+  return { minX, minY, maxX, maxY };
+}
+
 export function getPhaseNamesAtFrame(
   anim: AnimationSpec,
   frame: number,

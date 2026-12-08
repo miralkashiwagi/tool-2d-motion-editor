@@ -1,6 +1,9 @@
-import type { AnimationSpec } from "@motion-editor/shared";
+import type { AnimationSpec, CharacterSpec } from "@motion-editor/shared";
 import { describe, expect, it, vi } from "vitest";
 import {
+  VIDEO_EXPORT_HEIGHT,
+  VIDEO_EXPORT_WIDTH,
+  computeAutoFitCamera,
   computeFrameTimingUs,
   encodeFramesWithWebCodecs,
   getPhaseNamesAtFrame,
@@ -10,6 +13,7 @@ import {
   selectContactSheetColumns,
   selectContactSheetFrames,
 } from "../mediaExporter";
+import { computeAnimationCharacterBounds } from "../viewport";
 
 function makeBaseAnim(overrides?: Partial<AnimationSpec>): AnimationSpec {
   return {
@@ -558,5 +562,264 @@ describe("encodeFramesWithWebCodecs", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+function makeTestCharacter(overrides?: Partial<CharacterSpec>): CharacterSpec {
+  return {
+    id: "hero",
+    name: "Hero",
+    fps: 60,
+    facing: "right",
+    parts: {
+      body: {
+        id: "body",
+        name: "Body",
+        w: 60,
+        h: 80,
+        pivotX: 0.5,
+        pivotY: 0.5,
+        meshCols: 4,
+        meshRows: 4,
+      },
+    },
+    bones: [
+      {
+        id: "root",
+        role: "root",
+        parentId: null,
+        length: 0,
+        bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+      },
+    ],
+    slots: [
+      {
+        id: "slot_body",
+        boneId: "root",
+        partId: "body",
+        zOrder: 0,
+        visible: true,
+      },
+    ],
+    animations: {},
+    ...overrides,
+  };
+}
+
+describe("computeAutoFitCamera", () => {
+  it("returns default camera when bounds is null", () => {
+    expect(
+      computeAutoFitCamera(null, VIDEO_EXPORT_WIDTH, VIDEO_EXPORT_HEIGHT),
+    ).toEqual({
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+    });
+    expect(VIDEO_EXPORT_WIDTH).toBe(640);
+    expect(VIDEO_EXPORT_HEIGHT).toBe(480);
+  });
+
+  it("fits arbitrary bounds (wide, tall, large travel, negative coordinates) inside padded 640x480 viewport", () => {
+    const left = 32;
+    const right = 32;
+    const top = 48;
+    const bottom = 32;
+
+    const cases = [
+      { name: "wide movement", minX: -120, minY: -90, maxX: 820, maxY: 30 },
+      { name: "tall jump", minX: -40, minY: -950, maxX: 60, maxY: 20 },
+      { name: "negative biased", minX: -1400, minY: -800, maxX: -600, maxY: -300 },
+      { name: "small sprite", minX: -15, minY: -20, maxX: 15, maxY: 20 },
+    ];
+
+    for (const c of cases) {
+      const { zoom, panX, panY } = computeAutoFitCamera(
+        c,
+        VIDEO_EXPORT_WIDTH,
+        VIDEO_EXPORT_HEIGHT,
+      );
+
+      expect(zoom).toBeGreaterThanOrEqual(0.05);
+      expect(zoom).toBeLessThanOrEqual(4);
+
+      const corners = [
+        { x: c.minX, y: c.minY },
+        { x: c.maxX, y: c.minY },
+        { x: c.minX, y: c.maxY },
+        { x: c.maxX, y: c.maxY },
+      ];
+
+      for (const corner of corners) {
+        const cx = VIDEO_EXPORT_WIDTH * 0.5 + panX + corner.x * zoom;
+        const cy = VIDEO_EXPORT_HEIGHT * 0.72 + panY + corner.y * zoom;
+        expect(cx).toBeGreaterThanOrEqual(left - 1e-6);
+        expect(cx).toBeLessThanOrEqual(VIDEO_EXPORT_WIDTH - right + 1e-6);
+        expect(cy).toBeGreaterThanOrEqual(top - 1e-6);
+        expect(cy).toBeLessThanOrEqual(VIDEO_EXPORT_HEIGHT - bottom + 1e-6);
+      }
+    }
+  });
+});
+
+describe("computeAnimationCharacterBounds", () => {
+  it("encloses all part vertices across frames with translation, rotation, and mesh deformation", () => {
+    const ch = makeTestCharacter({
+      parts: {
+        arm: {
+          id: "arm",
+          name: "Arm",
+          w: 100,
+          h: 20,
+          pivotX: 0,
+          pivotY: 0.5,
+          meshCols: 4,
+          meshRows: 4,
+        },
+      },
+      bones: [
+        {
+          id: "root",
+          role: "root",
+          parentId: null,
+          length: 0,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+        {
+          id: "shoulder",
+          role: "limb",
+          parentId: "root",
+          length: 100,
+          bindPose: { x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        },
+      ],
+      slots: [
+        {
+          id: "slot_arm",
+          boneId: "shoulder",
+          partId: "arm",
+          zOrder: 0,
+          visible: true,
+        },
+      ],
+    });
+
+    const anim = makeBaseAnim({
+      durationFrames: 3,
+      boneTracks: {
+        root: [
+          { frame: 0, x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+          { frame: 1, x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+          { frame: 2, x: 250, y: 120, rot: 0, sx: 1, sy: 1 },
+        ],
+        shoulder: [
+          { frame: 0, x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+          { frame: 1, x: 0, y: 0, rot: 90, sx: 1, sy: 1 },
+          { frame: 2, x: 0, y: 0, rot: 0, sx: 1, sy: 1 },
+        ],
+      },
+      meshTracks: {
+        slot_arm: [
+          {
+            frame: 2,
+            offsets: [{ c: 3, r: 3, dx: 45, dy: -60 }],
+          },
+        ],
+      },
+    });
+
+    const bounds = computeAnimationCharacterBounds(ch, anim);
+    expect(bounds).not.toBeNull();
+    // Frame 0: arm spans x=[0, 100], y=[-10, 10]
+    expect(bounds!.minX).toBeLessThanOrEqual(0);
+    // Frame 1: rotated 90 deg CCW (wb.rot=90 -> rad=-90 deg -> screen +x maps to -y):
+    // tip (100, 0) goes to (0, -100), corners span x=[-10, 10], y=[-100, 0]
+    expect(bounds!.minX).toBeLessThanOrEqual(-10);
+    expect(bounds!.minY).toBeLessThanOrEqual(-100);
+    // Frame 2: root at (250, 120) -> screen pos (250, -120).
+    // Local vertex (c=3, r=3) is (100, 10) + offset (45, -60) = (145, -50) -> screen (395, -170)
+    expect(bounds!.maxX).toBeCloseTo(395, 4);
+    expect(bounds!.minY).toBeCloseTo(-170, 4);
+    expect(bounds!.maxY).toBeCloseTo(10, 4);
+  });
+
+  it("ignores invisible slots and collision boxes (anim.boxes)", () => {
+    const ch = makeTestCharacter({
+      parts: {
+        body: {
+          id: "body",
+          name: "Body",
+          w: 40,
+          h: 60,
+          pivotX: 0.5,
+          pivotY: 0.5,
+          meshCols: 2,
+          meshRows: 2,
+        },
+        hiddenCape: {
+          id: "hiddenCape",
+          name: "Hidden Cape",
+          w: 800,
+          h: 600,
+          pivotX: 0.5,
+          pivotY: 0.5,
+          meshCols: 2,
+          meshRows: 2,
+        },
+      },
+      slots: [
+        {
+          id: "slot_body",
+          boneId: "root",
+          partId: "body",
+          zOrder: 0,
+          visible: true,
+        },
+        {
+          id: "slot_hidden",
+          boneId: "root",
+          partId: "hiddenCape",
+          zOrder: 1,
+          visible: false,
+        },
+      ],
+    });
+
+    const anim = makeBaseAnim({
+      durationFrames: 5,
+      boxes: [
+        {
+          id: "huge_hitbox",
+          type: "hitbox",
+          boneId: "root",
+          keys: [
+            {
+              frame: 0,
+              active: true,
+              x: 1000,
+              y: 1000,
+              w: 2000,
+              h: 2000,
+            },
+          ],
+        },
+      ],
+    });
+
+    const bounds = computeAnimationCharacterBounds(ch, anim);
+    expect(bounds).toEqual({
+      minX: -20,
+      minY: -30,
+      maxX: 20,
+      maxY: 30,
+    });
+  });
+
+  it("returns null when character has no bones or visible parts", () => {
+    const emptyCh = makeTestCharacter({
+      parts: {},
+      bones: [],
+      slots: [],
+    });
+    expect(computeAnimationCharacterBounds(emptyCh, makeBaseAnim())).toBeNull();
   });
 });
