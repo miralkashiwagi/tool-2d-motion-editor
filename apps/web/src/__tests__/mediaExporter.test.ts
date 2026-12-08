@@ -1,8 +1,11 @@
 import type { AnimationSpec } from "@motion-editor/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  computeFrameTimingUs,
+  encodeFramesWithWebCodecs,
   getPhaseNamesAtFrame,
   pickSupportedVideoMimeType,
+  pickSupportedWebCodecsConfig,
   resolveContactSheetLimits,
   selectContactSheetColumns,
   selectContactSheetFrames,
@@ -291,5 +294,269 @@ describe("pickSupportedVideoMimeType", () => {
       return mime === "video/webm";
     });
     expect(fallback).toEqual({ mimeType: "video/webm", ext: "webm" });
+  });
+});
+
+describe("computeFrameTimingUs", () => {
+  it("produces contiguous timestamps with zero drift over 1 second at 60fps", () => {
+    const fps = 60;
+    const timings = Array.from({ length: 60 }, (_, frame) =>
+      computeFrameTimingUs(frame, fps),
+    );
+    expect(timings[0].timestamp).toBe(0);
+    let totalDuration = 0;
+    for (let i = 0; i < timings.length; i++) {
+      expect(timings[i].duration).toBeGreaterThanOrEqual(1);
+      totalDuration += timings[i].duration;
+      if (i + 1 < timings.length) {
+        expect(timings[i].timestamp + timings[i].duration).toBe(
+          timings[i + 1].timestamp,
+        );
+      }
+    }
+    expect(totalDuration).toBe(1_000_000);
+  });
+
+  it("produces gapless, non-overlapping timings at 30fps and 24fps", () => {
+    for (const fps of [30, 24]) {
+      const timings = Array.from({ length: fps * 2 }, (_, frame) =>
+        computeFrameTimingUs(frame, fps),
+      );
+      expect(timings[0].timestamp).toBe(0);
+      let totalDuration = 0;
+      for (let i = 0; i < timings.length; i++) {
+        expect(timings[i].duration).toBeGreaterThanOrEqual(1);
+        totalDuration += timings[i].duration;
+        if (i + 1 < timings.length) {
+          expect(timings[i].timestamp + timings[i].duration).toBe(
+            timings[i + 1].timestamp,
+          );
+        }
+      }
+      expect(totalDuration).toBe(2_000_000);
+    }
+  });
+});
+
+describe("pickSupportedWebCodecsConfig", () => {
+  it("picks avc1.640028 when all candidates are supported", async () => {
+    const seen: VideoEncoderConfig[] = [];
+    const picked = await pickSupportedWebCodecsConfig(1280, 720, 60, async (cfg) => {
+      seen.push(cfg);
+      return { supported: true, config: cfg };
+    });
+
+    expect(picked).not.toBeNull();
+    expect(picked?.muxerCodec).toBe("avc");
+    expect(picked?.config.codec).toBe("avc1.640028");
+    expect(picked?.config.avc).toEqual({ format: "avc" });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("falls back to vp09.00.10.08 when all AVC codecs are unsupported", async () => {
+    const picked = await pickSupportedWebCodecsConfig(800, 600, 60, async (cfg) => ({
+      supported: cfg.codec.startsWith("vp09"),
+      config: cfg,
+    }));
+
+    expect(picked).not.toBeNull();
+    expect(picked?.muxerCodec).toBe("vp9");
+    expect(picked?.config.codec).toBe("vp09.00.10.08");
+    expect(picked?.config.avc).toBeUndefined();
+  });
+
+  it("ignores thrown/rejected errors and continues to the next candidate", async () => {
+    const picked = await pickSupportedWebCodecsConfig(800, 600, 30, async (cfg) => {
+      if (cfg.codec === "avc1.640028") {
+        throw new Error("probe crash");
+      }
+      if (cfg.codec === "avc1.4d0028") {
+        return { supported: false };
+      }
+      return { supported: cfg.codec === "avc1.420028" };
+    });
+
+    expect(picked).not.toBeNull();
+    expect(picked?.muxerCodec).toBe("avc");
+    expect(picked?.config.codec).toBe("avc1.420028");
+    expect(picked?.config.width).toBe(800);
+    expect(picked?.config.height).toBe(600);
+    expect(picked?.config.framerate).toBe(30);
+    expect(picked?.config.bitrate).toBe(4_000_000);
+  });
+
+  it("returns null when no codec is supported", async () => {
+    const picked = await pickSupportedWebCodecsConfig(800, 600, 60, async () => ({
+      supported: false,
+    }));
+    expect(picked).toBeNull();
+  });
+});
+
+describe("encodeFramesWithWebCodecs", () => {
+  it("encodes every frame in order, closes all VideoFrames, flushes encoder, and produces MP4 with ftyp box", async () => {
+    const createdFrames: Array<{ timestamp: number; duration: number; closed: boolean }> = [];
+    const encodedCalls: Array<{
+      timestamp: number;
+      duration: number;
+      keyFrame: boolean | undefined;
+    }> = [];
+    const renderedFrames: number[] = [];
+    const progressValues: number[] = [];
+    let flushCalled = 0;
+    let closeCalled = 0;
+
+    class MockEncodedVideoChunk {
+      readonly type: "key" | "delta";
+      readonly timestamp: number;
+      readonly duration: number;
+      readonly byteLength: number;
+      private readonly bytes: Uint8Array;
+
+      constructor(init: {
+        type: "key" | "delta";
+        timestamp: number;
+        duration: number;
+        data: Uint8Array;
+      }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.duration = init.duration;
+        this.bytes = init.data;
+        this.byteLength = init.data.byteLength;
+      }
+
+      copyTo(dest: Uint8Array): void {
+        dest.set(this.bytes);
+      }
+    }
+
+    class MockVideoFrame {
+      readonly timestamp: number;
+      readonly duration: number;
+      closed = false;
+
+      constructor(
+        _source: CanvasImageSource,
+        init: { timestamp: number; duration: number },
+      ) {
+        this.timestamp = init.timestamp;
+        this.duration = init.duration;
+        createdFrames.push(this);
+      }
+
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    class MockVideoEncoder {
+      state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      encodeQueueSize = 0;
+      private config: VideoEncoderConfig | null = null;
+      private readonly output: (
+        chunk: EncodedVideoChunk,
+        meta?: EncodedVideoChunkMetadata,
+      ) => void;
+      private emittedFirstChunk = false;
+
+      constructor(init: {
+        output: (chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) => void;
+        error: (err: DOMException) => void;
+      }) {
+        this.output = init.output;
+      }
+
+      configure(config: VideoEncoderConfig): void {
+        this.config = config;
+        this.state = "configured";
+      }
+
+      encode(frame: MockVideoFrame, options?: { keyFrame?: boolean }): void {
+        encodedCalls.push({
+          timestamp: frame.timestamp,
+          duration: frame.duration,
+          keyFrame: options?.keyFrame,
+        });
+
+        const chunk = new MockEncodedVideoChunk({
+          type: options?.keyFrame ? "key" : "delta",
+          timestamp: frame.timestamp,
+          duration: frame.duration,
+          data: new Uint8Array([0x00, 0x00, 0x00, 0x02, 0x65, 0x88]),
+        }) as unknown as EncodedVideoChunk;
+
+        const meta: EncodedVideoChunkMetadata | undefined = this.emittedFirstChunk
+          ? undefined
+          : {
+              decoderConfig: {
+                codec: this.config?.codec ?? "avc1.640028",
+                description: new Uint8Array([0x01, 0x64, 0x00, 0x28]),
+              },
+            };
+        this.emittedFirstChunk = true;
+        this.output(chunk, meta);
+      }
+
+      async flush(): Promise<void> {
+        flushCalled++;
+      }
+
+      close(): void {
+        if (this.state !== "closed") {
+          this.state = "closed";
+          closeCalled++;
+        }
+      }
+    }
+
+    vi.stubGlobal("EncodedVideoChunk", MockEncodedVideoChunk);
+    vi.stubGlobal("VideoFrame", MockVideoFrame);
+    vi.stubGlobal("VideoEncoder", MockVideoEncoder);
+
+    try {
+      const totalFrames = 10;
+      const fps = 60;
+      const blob = await encodeFramesWithWebCodecs({
+        canvas: {} as CanvasImageSource,
+        width: 800,
+        height: 600,
+        fps,
+        durationFrames: totalFrames,
+        config: {
+          codec: "avc1.640028",
+          width: 800,
+          height: 600,
+          bitrate: 4_000_000,
+          framerate: fps,
+          avc: { format: "avc" },
+        },
+        muxerCodec: "avc",
+        renderFrame: (frame) => {
+          renderedFrames.push(frame);
+        },
+        onProgress: (p) => {
+          progressValues.push(p);
+        },
+      });
+
+      expect(renderedFrames).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(encodedCalls).toHaveLength(10);
+      expect(encodedCalls[0].keyFrame).toBe(true);
+      expect(encodedCalls[1].keyFrame).toBe(false);
+      expect(createdFrames).toHaveLength(10);
+      expect(createdFrames.every((f) => f.closed)).toBe(true);
+      expect(flushCalled).toBe(1);
+      expect(closeCalled).toBe(1);
+      expect(progressValues[progressValues.length - 1]).toBe(1);
+
+      expect(blob.type).toBe("video/mp4");
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      expect(bytes.byteLength).toBeGreaterThan(8);
+      const boxType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+      expect(boxType).toBe("ftyp");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

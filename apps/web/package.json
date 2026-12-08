@@ -11,7 +11,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@motion-editor/shared": "0.1.0"
+    "@motion-editor/shared": "0.1.0",
+    "mp4-muxer": "^5.2.2"
   },
   "devDependencies": {
     "vite": "^6.3.5"

@@ -1,4 +1,5 @@
 import type { AnimationSpec } from "@motion-editor/shared";
+import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { getAnim, getChar, getState } from "./store";
 import {
   getPhaseNamesAtFrame,
@@ -173,21 +174,178 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   triggerDownloadUrl(url, filename, 1000);
 }
 
-export async function downloadAnimationVideo(options?: {
+const WEBCODECS_CANDIDATES: ReadonlyArray<{
+  codec: string;
+  muxerCodec: "avc" | "vp9";
+}> = [
+  { codec: "avc1.640028", muxerCodec: "avc" },
+  { codec: "avc1.4d0028", muxerCodec: "avc" },
+  { codec: "avc1.420028", muxerCodec: "avc" },
+  { codec: "avc1.64001f", muxerCodec: "avc" },
+  { codec: "avc1.42001f", muxerCodec: "avc" },
+  { codec: "vp09.00.10.08", muxerCodec: "vp9" },
+];
+
+export function computeFrameTimingUs(
+  frame: number,
+  fps: number,
+): { timestamp: number; duration: number } {
+  const timestamp = Math.round((frame * 1_000_000) / fps);
+  const nextTimestamp = Math.round(((frame + 1) * 1_000_000) / fps);
+  const duration = Math.max(1, nextTimestamp - timestamp);
+  return { timestamp, duration };
+}
+
+export async function pickSupportedWebCodecsConfig(
+  width: number,
+  height: number,
+  fps: number,
+  isConfigSupported: (config: VideoEncoderConfig) => Promise<VideoEncoderSupport>,
+): Promise<{ config: VideoEncoderConfig; muxerCodec: "avc" | "vp9" } | null> {
+  for (const candidate of WEBCODECS_CANDIDATES) {
+    const candidateConfig: VideoEncoderConfig = {
+      codec: candidate.codec,
+      width,
+      height,
+      bitrate: 4_000_000,
+      framerate: fps,
+      ...(candidate.muxerCodec === "avc" ? { avc: { format: "avc" } } : {}),
+    };
+    try {
+      const support = await isConfigSupported(candidateConfig);
+      if (support.supported) {
+        return {
+          config: support.config ?? candidateConfig,
+          muxerCodec: candidate.muxerCodec,
+        };
+      }
+    } catch {
+      // Ignore probe errors and try next codec candidate.
+    }
+  }
+  return null;
+}
+
+export interface EncodeFramesWithWebCodecsOptions {
+  canvas: CanvasImageSource;
+  width: number;
+  height: number;
+  fps: number;
+  durationFrames: number;
+  config: VideoEncoderConfig;
+  muxerCodec: "avc" | "vp9";
+  renderFrame: (frame: number) => void;
+  onProgress?: (progress: number) => void;
+}
+
+export async function encodeFramesWithWebCodecs(
+  options: EncodeFramesWithWebCodecsOptions,
+): Promise<Blob> {
+  const {
+    canvas,
+    width,
+    height,
+    fps,
+    durationFrames,
+    config,
+    muxerCodec,
+    renderFrame,
+    onProgress,
+  } = options;
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    fastStart: "in-memory",
+    video: {
+      codec: muxerCodec,
+      width,
+      height,
+    },
+  });
+
+  let encoderError: Error | null = null;
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      muxer.addVideoChunk(chunk, meta);
+    },
+    error: (err) => {
+      encoderError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+
+  const totalFrames = Math.max(1, Math.floor(Number(durationFrames) || 1));
+  const keyFrameInterval = Math.max(1, Math.round(fps));
+
+  try {
+    encoder.configure(config);
+
+    for (let frame = 0; frame < totalFrames; frame++) {
+      if (encoderError) {
+        throw encoderError;
+      }
+
+      renderFrame(frame);
+      const { timestamp, duration } = computeFrameTimingUs(frame, fps);
+      const videoFrame = new VideoFrame(canvas, { timestamp, duration });
+      try {
+        encoder.encode(videoFrame, {
+          keyFrame: frame === 0 || frame % keyFrameInterval === 0,
+        });
+      } finally {
+        videoFrame.close();
+      }
+
+      onProgress?.((frame + 1) / totalFrames);
+
+      while (encoder.encodeQueueSize > 8) {
+        if (encoderError) {
+          throw encoderError;
+        }
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+
+      if ((frame + 1) % 4 === 0) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+
+    if (encoderError) {
+      throw encoderError;
+    }
+
+    await encoder.flush();
+
+    if (encoderError) {
+      throw encoderError;
+    }
+
+    encoder.close();
+    muxer.finalize();
+
+    return new Blob([target.buffer], { type: "video/mp4" });
+  } finally {
+    if (encoder.state !== "closed") {
+      encoder.close();
+    }
+  }
+}
+
+async function recordWithMediaRecorder(options: {
+  canvas: HTMLCanvasElement;
+  fps: number;
+  durationFrames: number;
+  filenameBase: string;
+  renderFrame: (frame: number) => void;
   onProgress?: (progress: number) => void;
 }): Promise<void> {
-  const ch = getChar();
-  const state = getState();
-  const anim = getAnim(ch);
-  if (!anim) {
-    throw new Error("エクスポート対象のアニメーションがありません。");
-  }
+  const { canvas, fps, durationFrames, filenameBase, renderFrame, onProgress } =
+    options;
 
-  if (typeof document === "undefined" || typeof MediaRecorder === "undefined") {
+  if (typeof MediaRecorder === "undefined") {
     throw new Error("このブラウザは MediaRecorder による動画録画に対応していません。");
   }
 
-  const canvas = document.createElement("canvas");
   if (typeof canvas.captureStream !== "function") {
     throw new Error("このブラウザは canvas.captureStream による動画録画に対応していません。");
   }
@@ -201,40 +359,11 @@ export async function downloadAnimationVideo(options?: {
     );
   }
 
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("2D Canvas コンテキストの初期化に失敗しました。");
-  }
-
-  const vpSize = getViewportCssSize();
-  const width = vpSize ? clampEven(vpSize.width, 640, 1280) : 800;
-  const height = vpSize ? clampEven(vpSize.height, 480, 720) : 600;
-  canvas.width = width;
-  canvas.height = height;
-
-  const zoom = state.zoom;
-  const panX = state.pan.x;
-  const panY = state.pan.y;
-  const fps = Math.max(1, Number(ch.fps) || 60);
-  const maxFrame = Math.max(0, anim.durationFrames - 1);
+  const maxFrame = Math.max(0, durationFrames - 1);
   const frameMs = 1000 / fps;
 
-  const renderFrame = (frame: number) => {
-    renderAnimationFrameToContext(ctx, ch, anim, frame, {
-      width,
-      height,
-      zoom,
-      panX,
-      panY,
-      showGrid: true,
-      showGround: true,
-      showOverlay: true,
-      compactOverlay: false,
-    });
-  };
-
   renderFrame(0);
-  options?.onProgress?.(0);
+  onProgress?.(0);
 
   const stream = canvas.captureStream(fps);
   const chunks: BlobPart[] = [];
@@ -261,7 +390,7 @@ export async function downloadAnimationVideo(options?: {
     recorder.start();
 
     if (maxFrame === 0) {
-      options?.onProgress?.(1);
+      onProgress?.(1);
     } else {
       const startTime = performance.now();
       let lastRenderedFrame = 0;
@@ -274,7 +403,7 @@ export async function downloadAnimationVideo(options?: {
             lastRenderedFrame = targetFrame;
             renderFrame(targetFrame);
           }
-          options?.onProgress?.(Math.min(1, targetFrame / maxFrame));
+          onProgress?.(Math.min(1, targetFrame / maxFrame));
           if (targetFrame >= maxFrame) {
             resolve();
             return;
@@ -294,12 +423,92 @@ export async function downloadAnimationVideo(options?: {
     }
 
     const blob = await recordingFinished;
-    triggerBlobDownload(blob, `${ch.id}_${state.activeAnimName}.${picked.ext}`);
+    triggerBlobDownload(blob, `${filenameBase}.${picked.ext}`);
   } finally {
     for (const track of stream.getTracks()) {
       track.stop();
     }
   }
+}
+
+export async function downloadAnimationVideo(options?: {
+  onProgress?: (progress: number) => void;
+}): Promise<void> {
+  const ch = getChar();
+  const state = getState();
+  const anim = getAnim(ch);
+  if (!anim) {
+    throw new Error("エクスポート対象のアニメーションがありません。");
+  }
+
+  if (typeof document === "undefined") {
+    throw new Error("このブラウザは動画録画に対応していません。");
+  }
+
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("2D Canvas コンテキストの初期化に失敗しました。");
+  }
+
+  const vpSize = getViewportCssSize();
+  const width = vpSize ? clampEven(vpSize.width, 640, 1280) : 800;
+  const height = vpSize ? clampEven(vpSize.height, 480, 720) : 600;
+  canvas.width = width;
+  canvas.height = height;
+
+  const zoom = state.zoom;
+  const panX = state.pan.x;
+  const panY = state.pan.y;
+  const fps = Math.max(1, Number(ch.fps) || 60);
+
+  const renderFrame = (frame: number) => {
+    renderAnimationFrameToContext(ctx, ch, anim, frame, {
+      width,
+      height,
+      zoom,
+      panX,
+      panY,
+      showGrid: true,
+      showGround: true,
+      showOverlay: true,
+      compactOverlay: false,
+    });
+  };
+
+  if (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") {
+    const pickedWebCodecs = await pickSupportedWebCodecsConfig(
+      width,
+      height,
+      fps,
+      (cfg) => VideoEncoder.isConfigSupported(cfg),
+    );
+    if (pickedWebCodecs) {
+      options?.onProgress?.(0);
+      const blob = await encodeFramesWithWebCodecs({
+        canvas,
+        width,
+        height,
+        fps,
+        durationFrames: anim.durationFrames,
+        config: pickedWebCodecs.config,
+        muxerCodec: pickedWebCodecs.muxerCodec,
+        renderFrame,
+        onProgress: options?.onProgress,
+      });
+      triggerBlobDownload(blob, `${ch.id}_${state.activeAnimName}.mp4`);
+      return;
+    }
+  }
+
+  await recordWithMediaRecorder({
+    canvas,
+    fps,
+    durationFrames: anim.durationFrames,
+    filenameBase: `${ch.id}_${state.activeAnimName}`,
+    renderFrame,
+    onProgress: options?.onProgress,
+  });
 }
 
 export function downloadContactSheetPng(maxFrames?: number): void {
