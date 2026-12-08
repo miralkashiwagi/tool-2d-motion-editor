@@ -3715,9 +3715,10 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "cubic-out",
       "cubic-in-out",
     ]);
-    expect(generic.result.structuredContent?.feedbackRecipes.length).toBeGreaterThanOrEqual(9);
+    expect(generic.result.structuredContent?.feedbackRecipes.length).toBeGreaterThanOrEqual(18);
     expect(generic.result.structuredContent?.visualCritiqueRubric.criteria).toHaveLength(4);
     expect(generic.result.structuredContent?.characterBrief).toBeUndefined();
+    expect(genericText).toContain("ファンタジー");
 
     const contextual = await callGuide({
       characterId: "enemy_dragon",
@@ -3740,6 +3741,66 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(matchedIds).toContain("secondary_motion_lag_missing");
     expect(matchedIds).toContain("weak_lacks_punch");
     expect(contextual.result.content[0].text).toContain("Highlighted Feedback Recipes");
+
+    const fantasyCases: Array<{ feedback: string; expectedTopId: string }> = [
+      {
+        feedback: "ボスの攻撃予兆が分かりにくい",
+        expectedTopId: "enemy_telegraph_unreadable",
+      },
+      {
+        feedback: "剣の斬撃が手打ちに見える",
+        expectedTopId: "melee_slash_no_step_or_arc",
+      },
+      {
+        feedback: "魔法の反動がない",
+        expectedTopId: "magic_cast_flat_no_recoil",
+      },
+      {
+        feedback: "ジャンプの着地がフワフワ",
+        expectedTopId: "jump_landing_no_weight",
+      },
+      {
+        feedback: "斬った手応えがなく空気を切っている",
+        expectedTopId: "missing_hitstop_or_impact",
+      },
+      {
+        feedback: "プレイヤーの操作がもっさりして発生が遅い",
+        expectedTopId: "player_startup_sluggish",
+      },
+      {
+        feedback: "回避ダッシュにスピード感がない",
+        expectedTopId: "dodge_dash_no_speed",
+      },
+      {
+        feedback: "シルエットが潰れて何をしているか見づらい",
+        expectedTopId: "silhouette_muddled_twinning",
+      },
+      {
+        feedback: "被弾のノックバックが弱々しい",
+        expectedTopId: "hit_flinch_knockback_weak",
+      },
+      {
+        feedback: "Boss attack telegraph windup is unreadable",
+        expectedTopId: "enemy_telegraph_unreadable",
+      },
+    ];
+
+    for (const tc of fantasyCases) {
+      const res = await callGuide({ feedback: tc.feedback });
+      expect(res.result.isError).not.toBe(true);
+      const ids = res.result.structuredContent?.matchedFeedbackRecipes?.map((r) => r.id) ?? [];
+      expect(ids).toContain(tc.expectedTopId);
+      expect(ids[0]).toBe(tc.expectedTopId);
+    }
+
+    const enMultiRes = await callGuide({
+      feedback: "Boss telegraph windup is unreadable and greatsword slash feels arm-only with missing hitstop",
+    });
+    const enMultiIds =
+      enMultiRes.result.structuredContent?.matchedFeedbackRecipes?.map((r) => r.id) ?? [];
+    expect(enMultiIds).toContain("enemy_telegraph_unreadable");
+    expect(enMultiIds).toContain("melee_slash_no_step_or_arc");
+    expect(enMultiIds).toContain("missing_hitstop_or_impact");
 
     const missingChar = await callGuide({ characterId: "does_not_exist" });
     expect(missingChar.result.isError).toBe(true);

@@ -383,6 +383,370 @@ const FEEDBACK_RECIPES: FeedbackRecipe[] = [
     exampleDelta:
       "loop: true, durationFrames: 48 の場合: 全ボーンで frame 0 === frame 48 の数値を一致させ、終端へ戻る区間を ease: 'cubic-in-out' に設定",
   },
+  {
+    id: "melee_slash_no_step_or_arc",
+    title:
+      "剣・槍・斧の斬撃が手打ちに見える / 踏み込み・リーチが足りない (Arm-Only Slash / Weak Reach)",
+    symptomsJa: [
+      "手打ちに見える",
+      "腕だけで振っている",
+      "斬撃のリーチが足りない",
+      "踏み込みが浅い",
+    ],
+    symptomsEn: [
+      "arm-only slash",
+      "weak reach",
+      "no lunge",
+      "arm-only swing",
+    ],
+    keywords: [
+      "手打ち",
+      "腕だけ",
+      "斬撃",
+      "剣",
+      "大剣",
+      "槍",
+      "斧",
+      "ハンマー",
+      "短剣",
+      "踏み込み",
+      "リーチ",
+      "振り抜き",
+      "slash",
+      "sword",
+      "greatsword",
+      "spear",
+      "axe",
+      "reach",
+      "arm-only",
+    ],
+    cause:
+      "root.x の引き・踏み込みと torso の捻りがなく腕ボーンだけで回転しているため手打ちになり、武器先端の円弧軌跡とリーチ感が出ていない。",
+    fixOperations: [
+      "予備動作（anticipation）で root.x を後方へ -4〜-8px 引き、torso.rot を逆方向へ捻って溜める（大剣・ハンマーは 12〜18f の長め溜め＋重み余韻、片手剣・短剣は 2〜4f でキレ重視）。",
+      "active で root.x を前方（+10〜+22px、ease: 'cubic-out'）へ踏み込みつつ、torso → upperArm → lowerArm → weapon を 1〜2f ずつ遅らせて大きな円弧（Arc）を描く。",
+      "振り抜きの 1〜2f のみ武器ボーン（+Y が長手方向）の sy を 1.12〜1.25 に瞬間誇張し、次キーで 1.0 に戻してリーチと斬れ味を強調する。",
+    ],
+    exampleDelta:
+      "root: F0(x:0)->F6(x:-6, cubic-in)->F10(x:16, cubic-out); torso F10 -> upperArm F11 -> lowerArm F12 -> weapon F13(sy:1.18)->F15(sy:1)",
+  },
+  {
+    id: "missing_hitstop_or_impact",
+    title:
+      "斬った・殴った手応えがない / 空気を切っている (No Impact / Missing Hitstop)",
+    symptomsJa: [
+      "斬った手応えがない",
+      "殴った手応えがない",
+      "空気を切っている",
+      "当たった感じがない",
+      "ヒット感がない",
+    ],
+    symptomsEn: [
+      "no impact",
+      "missing hitstop",
+      "no punch",
+      "hit feel",
+      "whiffing air",
+    ],
+    keywords: [
+      "手応え",
+      "空気を切",
+      "当たった感じ",
+      "ヒット感",
+      "ヒットストップ",
+      "hitstop",
+      "impact",
+      "no punch",
+      "hit feel",
+      "hit_impact",
+      "camera_shake",
+    ],
+    cause:
+      "最大伸展ポーズの静止（ヒットストップ）がなく振り抜きが素通りしており、set_attack_window の boxes とヒット演出 events のフレームも同期していない。",
+    fixOperations: [
+      "インパクト最大伸展ポーズを ease: 'stepped' または同一値キーで 2〜4f（強攻撃は 5〜8f）保持してヒットストップ感を演出する。",
+      "set_attack_window の boxes（startFrame..endFrame）を振り抜きフレームに厳密一致させ、ヒットフレームに events（hit_impact / camera_shake / play_se）を配置する。",
+      "ヒットストップ直後に進行方向と逆向きへ微小なリコイル（2〜5° 戻し）を入れてから recovery へ戻す。",
+    ],
+    exampleDelta:
+      "weapon: F12(rot:-85, ease:'stepped')->F15(rot:-85)->F17(rot:-80, ease:'cubic-out')->F25(rot:-15); hitbox: startFrame:12, endFrame:15; event@F12: 'hit_impact','camera_shake','play_se'",
+  },
+  {
+    id: "enemy_telegraph_unreadable",
+    title:
+      "敵・ボスの攻撃予兆が分かりにくい / 見てから避けられない (Unreadable Enemy Telegraph)",
+    symptomsJa: [
+      "攻撃予兆が分かりにくい",
+      "見てから避けられない",
+      "いきなり攻撃してくる",
+      "初見殺しに見える",
+    ],
+    symptomsEn: [
+      "unreadable telegraph",
+      "no windup",
+      "unfair boss attack",
+      "impossible to react",
+    ],
+    keywords: [
+      "予兆",
+      "テレグラフ",
+      "いきなり",
+      "避けられない",
+      "初見殺し",
+      "ボス",
+      "敵の攻撃",
+      "攻撃予兆",
+      "telegraph",
+      "boss",
+      "unreadable",
+      "windup",
+    ],
+    cause:
+      "敵・ボスの anticipation がプレイヤー並みに短く、待機ポーズとの明確なシルエット差別化（圧縮と開き）や予兆イベントが不足している。",
+    fixOperations: [
+      "敵・ボスの anticipation はプレイヤーより長め（通常敵 12〜20f、ボス大技 20〜36f @60fps）に設定し、phases に明示する。",
+      "Squash Before Launch: 溜め中に root.y を下げ sx: 1.08, sy: 0.90 程度に圧縮し、武器・腕を大きく開いて待機ポーズとシルエットを差別化する。",
+      "突進・跳躍直前に頭・上半身をターゲット側へ向け、溜め終盤 2〜4f に微振動（±2〜3deg）や events（telegraph_flash / play_se）を配置する。",
+    ],
+    exampleDelta:
+      "phases: anticipation 0..24; root: F0(y:0,sx:1,sy:1)->F16(y:-12,sx:1.08,sy:0.90, cubic-in)->F21(rot:-2)->F23(rot:2)->F25(active); event@F18: 'telegraph_flash'",
+  },
+  {
+    id: "player_startup_sluggish",
+    title:
+      "プレイヤーの操作がもっさりする / 発生が遅い (Sluggish Player Startup)",
+    symptomsJa: [
+      "操作がもっさりする",
+      "反応が遅い",
+      "出が遅い",
+      "発生が遅い",
+    ],
+    symptomsEn: [
+      "sluggish startup",
+      "unresponsive controls",
+      "slow startup",
+    ],
+    keywords: [
+      "もっさり",
+      "反応が遅い",
+      "出が遅い",
+      "発生が遅い",
+      "操作感",
+      "レスポンス",
+      "プレイヤー",
+      "発生",
+      "sluggish",
+      "startup",
+      "unresponsive",
+    ],
+    cause:
+      "プレイヤーの基本アクションで anticipation に多くのフレームを割きすぎており、入力から active 到達までの即応性が失われている。",
+    fixOperations: [
+      "プレイヤーの基本攻撃・ジャンプ・回避の anticipation は 1〜3f（60fps）に圧縮し、短いフレーム内でポーズ角度を大きく誇張する。",
+      "重みや余韻は発生前ではなく、active のヒットストップと recovery 側で演出する。",
+      "入力直後のキーから active ポーズへ ease: 'cubic-out' で即座にシルエット変化を見せる。",
+    ],
+    exampleDelta:
+      "phases: anticipation 0..2, active 3..7, recovery 8..20; weapon: F0(rot:10)->F2(rot:35, ease:'cubic-out')->F5(rot:-85, ease:'stepped')",
+  },
+  {
+    id: "magic_cast_flat_no_recoil",
+    title:
+      "魔法・詠唱・遠距離攻撃が地味 / 放った反動がない (Flat Magic Cast / No Recoil)",
+    symptomsJa: [
+      "魔法が地味",
+      "詠唱に動きがない",
+      "放った反動がない",
+      "反動がない",
+      "遠距離攻撃が軽い",
+    ],
+    symptomsEn: [
+      "flat magic cast",
+      "no spell recoil",
+      "static casting",
+    ],
+    keywords: [
+      "魔法",
+      "詠唱",
+      "杖",
+      "遠距離",
+      "反動",
+      "リコイル",
+      "地味",
+      "magic",
+      "cast",
+      "spell",
+      "staff",
+      "recoil",
+    ],
+    cause:
+      "詠唱中の微細な浮遊・布揺れがなく静止しており、発動時の前方解放に伴う後方リコイル（root.x と torso.rot）や発射イベントが欠けている。",
+    fixOperations: [
+      "詠唱フェーズで杖・手を掲げるか胸元へ引き寄せ、2〜4f 周期の微細な浮遊揺れとマント・ローブの揺らぎ（meshTracks / 末端ボーン）を入れる。",
+      "発動フレームで前方へ一気に解放しつつ root.x を後方（-4〜-10px）へ引く反動（リコイル）と torso.rot の後傾（CCW+）を追加する。",
+      "発動フレームに events（spawn_projectile / magic_flash / play_se）を配置し、余韻で杖とマントを戻す。",
+    ],
+    exampleDelta:
+      "cast F0..F14(root.y ±2px + cape meshOffsets dx:-6); release F15(staff rot:-65, root.x:-8, torso rot:12, ease:'cubic-out'); event@F15: 'spawn_projectile'",
+  },
+  {
+    id: "jump_landing_no_weight",
+    title:
+      "ジャンプ・着地・落下がフワフワする / 着地の重みがない (Floaty Jump / Stiff Landing)",
+    symptomsJa: [
+      "ジャンプがフワフワする",
+      "着地の重みがない",
+      "落下が棒立ち",
+      "着地が硬い",
+    ],
+    symptomsEn: [
+      "floaty jump",
+      "stiff landing",
+      "weightless fall",
+      "no landing squash",
+    ],
+    keywords: [
+      "ジャンプ",
+      "着地",
+      "落下",
+      "フワフワ",
+      "ふわふわ",
+      "棒立ち",
+      "跳躍",
+      "jump",
+      "landing",
+      "fall",
+      "takeoff",
+      "apex",
+    ],
+    cause:
+      "離陸の縦ストレッチ・頂点の抱え込み・落下時の末端引きずり・着地スクワッシュ＆オーバーシュート復帰がなく、垂直移動だけになっている。",
+    fixOperations: [
+      "離陸で 1〜2f 沈み込み後に脚を伸ばし、sx: 0.90, sy: 1.12 で縦ストレッチ（ease: 'cubic-out'）を入れる。",
+      "上昇頂点（apex）で膝を抱えてコンパクトにし、落下時は手・マント・髪を上方向（+Y）へ引きずる。",
+      "着地で root.y を沈め sx: 1.12, sy: 0.86 に圧縮（ease: 'cubic-out'）し、続く 3〜5f でわずかなオーバーシュート（sy: 1.03）を経て待機へ戻しつつ events（land_dust / play_se）を配置する。",
+    ],
+    exampleDelta:
+      "takeoff F2(sx:0.90,sy:1.12); apex F14(knee tucked); land F26(y:-8,sx:1.12,sy:0.86, cubic-out)->F30(y:0,sx:0.98,sy:1.03, cubic-in-out)->F34(sx:1,sy:1); event@F26: 'land_dust'",
+  },
+  {
+    id: "dodge_dash_no_speed",
+    title:
+      "回避ロール・ステップ・ダッシュにスピード感がない (Slow Dodge / Dash)",
+    symptomsJa: [
+      "回避にスピード感がない",
+      "ダッシュが速そうに見えない",
+      "ステップが重い",
+      "疾走感がない",
+    ],
+    symptomsEn: [
+      "slow dodge",
+      "no dash speed",
+      "no smear stretch",
+      "sluggish evade",
+    ],
+    keywords: [
+      "回避",
+      "ロール",
+      "ステップ",
+      "ダッシュ",
+      "疾走感",
+      "スピード感",
+      "dodge",
+      "roll",
+      "dash",
+      "evade",
+      "smear",
+    ],
+    cause:
+      "開始時の深い前傾と進行方向への水平ストレッチ（スメア）、マント・髪の後方引きずりおよび停止時の追い越し減速が不足している。",
+    fixOperations: [
+      "開始 1〜2f で体幹を大きく前傾させ、進行方向へ sx: 1.12〜1.18, sy: 0.88〜0.92 の水平ストレッチでスメア感を表現する。",
+      "マント・髪・帯（末端ボーン・meshTracks）は逆方向へほぼ水平に強く引きずり、停止時は親より 3〜5f 遅れて前方へ追い越させてから戻す。",
+      "終了時は急停止させず、低い構えの減速（ease: 'cubic-out'）で待機・走りへ滑らかに繋ぐ。",
+    ],
+    exampleDelta:
+      "dash F0..F2(torso rot:-28, root sx:1.15, sy:0.88, ease:'cubic-out') -> cape trailing horizontally -> stop F14..F19(cape overshoots forward then settles)",
+  },
+  {
+    id: "silhouette_muddled_twinning",
+    title:
+      "横スクロールでシルエットが潰れる / 何をしているか見づらい (Muddled Silhouette / Twinning)",
+    symptomsJa: [
+      "シルエットが潰れる",
+      "何をしているか見づらい",
+      "手足が重なる",
+      "左右対称に見える",
+    ],
+    symptomsEn: [
+      "muddled silhouette",
+      "twinning limbs",
+      "unreadable pose",
+      "overlapping parts",
+    ],
+    keywords: [
+      "シルエット",
+      "潰れる",
+      "潰れ",
+      "見づらい",
+      "重なる",
+      "対称",
+      "分かりにくい",
+      "silhouette",
+      "twinning",
+      "readable",
+      "muddy",
+    ],
+    cause:
+      "パーツが胴体と重なってネガティブスペースがなく、手前・奥の手足が同じ角度（Twinning）になり横スクロール視点の振れ幅も小さい。",
+    fixOperations: [
+      "黒塗りにしても動作が分かるスクイントテストを意識し、武器・腕・脚を胴体の輪郭外へ大きく開いてネガティブスペースを作る。",
+      "手前と奥の手足で角度・タイミングをずらして対称（Twinning）を避け、必要なら slotOrderTracks で前後関係（zOrder）を切り替える。",
+      "横スクロールでの視認性を確保するため、上下・前後の振れ幅を実写より大きめに誇張する。",
+    ],
+    exampleDelta:
+      "front_arm F8(rot:-65) vs back_arm F10(rot:35); weapon cleared outside torso silhouette; slotOrderTracks['slot_cape'] toggles zOrder on turn",
+  },
+  {
+    id: "hit_flinch_knockback_weak",
+    title:
+      "被弾・ノックバック・ダウンが弱々しい / ダメージ感がない (Weak Hit Reaction / Knockback)",
+    symptomsJa: [
+      "被弾が弱々しい",
+      "ノックバックが軽い",
+      "ダメージ感がない",
+      "吹き飛びが足りない",
+    ],
+    symptomsEn: [
+      "weak hit reaction",
+      "soft knockback",
+      "no flinch impact",
+      "stiff knockdown",
+    ],
+    keywords: [
+      "被弾",
+      "やられ",
+      "ノックバック",
+      "ダウン",
+      "吹き飛び",
+      "ダメージ",
+      "弱々しい",
+      "flinch",
+      "knockback",
+      "hurt",
+      "hit reaction",
+      "knockdown",
+    ],
+    cause:
+      "被弾直後の瞬間的な後方ノックバックと体幹の仰け反りが浅く、頭部・腕のむち打ち遅延やダウン接地時のバウンド余韻がない。",
+    fixOperations: [
+      "被弾 0〜2f で root.x を後方へ一気に下げ（-8〜-20px、ease: 'cubic-out'）、torso.rot を強く仰け反らせる（CCW+）。",
+      "頭・腕・武器を体幹より 1〜3f 遅らせて逆側へ振られる「むち打ち」動作を入れて衝撃の伝達を見せる。",
+      "小ダメージは 8〜12f で素早く復帰し、大ダウンは y=0 接地後に小さく 1 回バウンド（root.y: 0 -> +6 -> 0）させてから静止させる。",
+    ],
+    exampleDelta:
+      "flinch F0->F2(root.x:-14, torso rot:25, ease:'cubic-out') -> F4(head/arms lag whip) -> F11(recover); knockdown bounce F18(y:0)->F21(y:6)->F24(y:0)",
+  },
 ];
 
 const VISUAL_CRITIQUE_RUBRIC: {
@@ -594,6 +958,8 @@ export function buildMotionCraftGuideData(
   const mdLines: string[] = [
     "# tool-2d-motion-editor Motion Craft & Feedback Guide",
     "",
+    "汎用的な2D骨格・メッシュアニメーション原則に加え、ファンタジー系2D横スクロールアクション（剣戟・魔法・回避・ジャンプ・被弾・ボス予兆）に特化したフィードバック翻訳レシピを収録しています。",
+    "",
     "## Tool Specification Quick Reference",
     `- **Coordinate space**: ${conventionsSummary.coordinateSpace}`,
     `- **Angles & bone axis**: ${conventionsSummary.angleUnit}`,
@@ -689,6 +1055,8 @@ export function buildMotionCraftGuideData(
     ]),
     "",
     "## 4. Feedback Translation Recipes (「こう言われたらこう動かす」)",
+    "汎用モーション原則に加え、ファンタジー2D横スクロールアクション（剣戟・魔法・回避・ジャンプ・被弾・ボス予兆）向けの調整レシピを含みます。",
+    "",
     ...FEEDBACK_RECIPES.flatMap((recipe) => formatRecipeMarkdown(recipe)),
   );
 
