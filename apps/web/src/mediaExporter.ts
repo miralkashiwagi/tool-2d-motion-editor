@@ -34,16 +34,67 @@ export function pickSupportedVideoMimeType(
   return null;
 }
 
+export function resolveContactSheetLimits(durationFrames: number): {
+  maxFrames: number;
+  minFrames: number;
+} {
+  const duration = Math.floor(Number(durationFrames) || 0);
+  if (duration <= 1) {
+    return { maxFrames: 1, minFrames: 1 };
+  }
+  if (duration <= 16) {
+    return { maxFrames: duration, minFrames: Math.min(duration, 8) };
+  }
+  if (duration <= 24) {
+    return { maxFrames: 16, minFrames: 12 };
+  }
+  if (duration <= 40) {
+    return { maxFrames: 20, minFrames: 16 };
+  }
+  if (duration <= 60) {
+    return { maxFrames: 24, minFrames: 18 };
+  }
+  if (duration <= 90) {
+    return { maxFrames: 30, minFrames: 24 };
+  }
+  if (duration <= 120) {
+    return { maxFrames: 36, minFrames: 28 };
+  }
+  if (duration <= 160) {
+    return { maxFrames: 40, minFrames: 32 };
+  }
+  return { maxFrames: 48, minFrames: 36 };
+}
+
+export function selectContactSheetColumns(frameCount: number): number {
+  const count = Math.max(1, Math.floor(Number(frameCount) || 1));
+  if (count <= 4) return count;
+  if (count <= 16) return 4;
+  if (count <= 20) return 5;
+  if (count <= 36) return 6;
+  return 8;
+}
+
 export function selectContactSheetFrames(
   anim: AnimationSpec,
-  maxFrames = 16,
+  maxFrames?: number,
 ): number[] {
   const durationFrames = Math.floor(Number(anim.durationFrames) || 0);
-  if (durationFrames <= 1 || maxFrames <= 1) {
+  if (durationFrames <= 1 || (maxFrames !== undefined && maxFrames <= 1)) {
     return [0];
   }
 
-  const limit = Math.max(2, Math.floor(maxFrames));
+  let limit: number;
+  let minTarget: number;
+  if (maxFrames === undefined) {
+    const auto = resolveContactSheetLimits(durationFrames);
+    limit = Math.max(2, auto.maxFrames);
+    minTarget = Math.min(durationFrames, limit, auto.minFrames);
+  } else {
+    limit = Math.max(2, Math.floor(maxFrames));
+    minTarget = Math.min(durationFrames, limit, 8);
+  }
+
   const lastFrame = durationFrames - 1;
   const candidates = new Set<number>([0, lastFrame]);
 
@@ -81,10 +132,8 @@ export function selectContactSheetFrames(
     addCandidate(phase.endFrame);
   }
 
-  const minTarget = Math.min(durationFrames, limit, 8);
   if (candidates.size < minTarget && minTarget >= 2) {
     for (let i = 0; i < minTarget; i++) {
-      if (candidates.size >= limit) break;
       const sampled = Math.round((i * lastFrame) / (minTarget - 1));
       candidates.add(sampled);
     }
@@ -253,7 +302,7 @@ export async function downloadAnimationVideo(options?: {
   }
 }
 
-export function downloadContactSheetPng(maxFrames = 16): void {
+export function downloadContactSheetPng(maxFrames?: number): void {
   const ch = getChar();
   const state = getState();
   const anim = getAnim(ch);
@@ -262,7 +311,7 @@ export function downloadContactSheetPng(maxFrames = 16): void {
   }
 
   const frames = selectContactSheetFrames(anim, maxFrames);
-  const cols = Math.min(4, frames.length);
+  const cols = selectContactSheetColumns(frames.length);
   const rows = Math.ceil(frames.length / cols);
   const headerHeight = 42;
   const cellW = 360;

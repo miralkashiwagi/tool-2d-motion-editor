@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   getPhaseNamesAtFrame,
   pickSupportedVideoMimeType,
+  resolveContactSheetLimits,
+  selectContactSheetColumns,
   selectContactSheetFrames,
 } from "../mediaExporter";
 
@@ -125,6 +127,132 @@ describe("selectContactSheetFrames", () => {
     for (let i = 1; i < frames.length; i++) {
       expect(frames[i]).toBeGreaterThan(frames[i - 1]);
     }
+  });
+
+  it("auto-scales frame limits for short, medium, and long sparse animations", () => {
+    const cases = [
+      { durationFrames: 12, expectedMin: 8, expectedMax: 12 },
+      { durationFrames: 48, expectedMin: 18, expectedMax: 24 },
+      { durationFrames: 120, expectedMin: 28, expectedMax: 36 },
+      { durationFrames: 200, expectedMin: 36, expectedMax: 48 },
+    ];
+
+    for (const { durationFrames, expectedMin, expectedMax } of cases) {
+      const sparseAnim = makeBaseAnim({
+        durationFrames,
+        boneTracks: {
+          root: [{ frame: 0, x: 0, y: 0, rot: 0, sx: 1, sy: 1 }],
+        },
+      });
+      const frames = selectContactSheetFrames(sparseAnim);
+      expect(frames[0]).toBe(0);
+      expect(frames[frames.length - 1]).toBe(durationFrames - 1);
+      expect(frames.length).toBeGreaterThanOrEqual(expectedMin);
+      expect(frames.length).toBeLessThanOrEqual(expectedMax);
+      for (let i = 1; i < frames.length; i++) {
+        expect(frames[i]).toBeGreaterThan(frames[i - 1]);
+      }
+    }
+  });
+
+  it("auto-scales frame limits for short, medium, and long dense animations", () => {
+    const cases = [
+      { durationFrames: 12, expectedCount: 12 },
+      { durationFrames: 48, expectedCount: 24 },
+      { durationFrames: 120, expectedCount: 36 },
+      { durationFrames: 200, expectedCount: 48 },
+    ];
+
+    for (const { durationFrames, expectedCount } of cases) {
+      const keys = Array.from({ length: durationFrames }, (_, frame) => ({
+        frame,
+        x: frame,
+        y: 0,
+        rot: 0,
+        sx: 1,
+        sy: 1,
+      }));
+      const denseAnim = makeBaseAnim({
+        durationFrames,
+        boneTracks: { root: keys },
+      });
+      const frames = selectContactSheetFrames(denseAnim);
+      expect(frames).toHaveLength(expectedCount);
+      expect(frames[0]).toBe(0);
+      expect(frames[frames.length - 1]).toBe(durationFrames - 1);
+      for (let i = 1; i < frames.length; i++) {
+        expect(frames[i]).toBeGreaterThan(frames[i - 1]);
+      }
+    }
+  });
+
+  it("covers the latter half evenly when supplementing keys pushed past limit", () => {
+    // durationFrames = 48 -> auto limit = 24, minTarget = 18.
+    // 15 dense keys in frames 1..15 (+ 0 and 47 = 17 < 18) triggers full supplementation,
+    // which pushes candidates past 24 and must still retain latter-half samples.
+    const frontLoadedKeys = Array.from({ length: 15 }, (_, i) => ({
+      frame: i + 1,
+      x: i + 1,
+      y: 0,
+      rot: 0,
+      sx: 1,
+      sy: 1,
+    }));
+    const anim = makeBaseAnim({
+      durationFrames: 48,
+      boneTracks: { root: frontLoadedKeys },
+    });
+
+    const frames = selectContactSheetFrames(anim);
+    expect(frames).toHaveLength(24);
+    expect(frames[0]).toBe(0);
+    expect(frames[frames.length - 1]).toBe(47);
+    for (let i = 1; i < frames.length; i++) {
+      expect(frames[i]).toBeGreaterThan(frames[i - 1]);
+    }
+
+    const latterHalfFrames = frames.filter((f) => f >= 24 && f < 47);
+    expect(latterHalfFrames.length).toBeGreaterThanOrEqual(6);
+    expect(frames.some((f) => f >= 36 && f < 47)).toBe(true);
+  });
+});
+
+describe("resolveContactSheetLimits", () => {
+  it("returns appropriate maxFrames and minFrames across duration bands", () => {
+    expect(resolveContactSheetLimits(0)).toEqual({ maxFrames: 1, minFrames: 1 });
+    expect(resolveContactSheetLimits(1)).toEqual({ maxFrames: 1, minFrames: 1 });
+    expect(resolveContactSheetLimits(2)).toEqual({ maxFrames: 2, minFrames: 2 });
+    expect(resolveContactSheetLimits(10)).toEqual({ maxFrames: 10, minFrames: 8 });
+    expect(resolveContactSheetLimits(16)).toEqual({ maxFrames: 16, minFrames: 8 });
+    expect(resolveContactSheetLimits(17)).toEqual({ maxFrames: 16, minFrames: 12 });
+    expect(resolveContactSheetLimits(20)).toEqual({ maxFrames: 16, minFrames: 12 });
+    expect(resolveContactSheetLimits(24)).toEqual({ maxFrames: 16, minFrames: 12 });
+    expect(resolveContactSheetLimits(36)).toEqual({ maxFrames: 20, minFrames: 16 });
+    expect(resolveContactSheetLimits(40)).toEqual({ maxFrames: 20, minFrames: 16 });
+    expect(resolveContactSheetLimits(48)).toEqual({ maxFrames: 24, minFrames: 18 });
+    expect(resolveContactSheetLimits(60)).toEqual({ maxFrames: 24, minFrames: 18 });
+    expect(resolveContactSheetLimits(80)).toEqual({ maxFrames: 30, minFrames: 24 });
+    expect(resolveContactSheetLimits(90)).toEqual({ maxFrames: 30, minFrames: 24 });
+    expect(resolveContactSheetLimits(120)).toEqual({ maxFrames: 36, minFrames: 28 });
+    expect(resolveContactSheetLimits(150)).toEqual({ maxFrames: 40, minFrames: 32 });
+    expect(resolveContactSheetLimits(160)).toEqual({ maxFrames: 40, minFrames: 32 });
+    expect(resolveContactSheetLimits(200)).toEqual({ maxFrames: 48, minFrames: 36 });
+  });
+});
+
+describe("selectContactSheetColumns", () => {
+  it("selects grid column count across frame count bands", () => {
+    expect(selectContactSheetColumns(1)).toBe(1);
+    expect(selectContactSheetColumns(3)).toBe(3);
+    expect(selectContactSheetColumns(4)).toBe(4);
+    expect(selectContactSheetColumns(8)).toBe(4);
+    expect(selectContactSheetColumns(16)).toBe(4);
+    expect(selectContactSheetColumns(20)).toBe(5);
+    expect(selectContactSheetColumns(24)).toBe(6);
+    expect(selectContactSheetColumns(30)).toBe(6);
+    expect(selectContactSheetColumns(36)).toBe(6);
+    expect(selectContactSheetColumns(40)).toBe(8);
+    expect(selectContactSheetColumns(48)).toBe(8);
   });
 });
 
