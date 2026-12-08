@@ -935,6 +935,8 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(initJson.result.instructions).toContain("ABSOLUTE");
     expect(initJson.result.instructions).toContain("get_schema_guide");
     expect(initJson.result.instructions).toContain("get_image_creation_guide");
+    expect(initJson.result.instructions).toContain("get_motion_craft_guide");
+    expect(initJson.result.instructions).toContain("motion-editor://guides/motion-craft");
 
     const notifRes = await mcpCall("notifications/initialized", {}, null);
     expect(notifRes.status).toBe(202);
@@ -953,6 +955,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "list_characters",
       "get_schema_guide",
       "get_image_creation_guide",
+      "get_motion_craft_guide",
       "upsert_character",
       "get_character_rig",
       "get_animation",
@@ -3428,6 +3431,10 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
         uri: "motion-editor://guides/part-image-creation",
         mimeType: "text/markdown",
       }),
+      expect.objectContaining({
+        uri: "motion-editor://guides/motion-craft",
+        mimeType: "text/markdown",
+      }),
     ]);
 
     const templatesRes = await mcpCall("resources/templates/list");
@@ -3449,6 +3456,20 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(staticContents).toHaveLength(1);
     expect(staticContents[0].mimeType).toBe("text/markdown");
     expect(staticContents[0].text).toContain("Art Style Policy (Unconstrained)");
+
+    const motionGuideRead = await mcpCall("resources/read", {
+      uri: "motion-editor://guides/motion-craft",
+    });
+    const motionGuideContents = motionGuideRead.result?.contents as Array<{
+      uri: string;
+      mimeType: string;
+      text: string;
+    }>;
+    expect(motionGuideContents).toHaveLength(1);
+    expect(motionGuideContents[0].uri).toBe("motion-editor://guides/motion-craft");
+    expect(motionGuideContents[0].mimeType).toBe("text/markdown");
+    expect(motionGuideContents[0].text).toContain("Two-Stage Workflow");
+    expect(motionGuideContents[0].text).toContain("Feedback Translation Recipes");
 
     const charRead = await mcpCall("resources/read", {
       uri: "motion-editor://characters/enemy_dragon/image-guide",
@@ -3505,6 +3526,8 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(prompts.map((p) => p.name)).toEqual([
       "create_part_image_prompt",
       "plan_character_part_assets",
+      "design_natural_motion",
+      "refine_motion_from_feedback",
     ]);
 
     const genericPrompt = await mcpCall("prompts/get", {
@@ -3556,10 +3579,170 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     });
     expect(missingRequired.error?.code).toBe(-32602);
 
+    const designMotionPrompt = await mcpCall("prompts/get", {
+      name: "design_natural_motion",
+      arguments: {
+        characterId: "enemy_dragon",
+        animationName: "wing_slam",
+        motionGoal: "Heavy aerial wing slam with anticipation and follow-through",
+        styleNotes: "Weighty boss feel at 60fps",
+      },
+    });
+    const designMotionMsgs = designMotionPrompt.result?.messages as Array<{
+      role: string;
+      content: { type: string; text: string };
+    }>;
+    expect(designMotionMsgs[0].role).toBe("user");
+    expect(designMotionMsgs[0].content.text).toContain("Crimson Wyvern");
+    expect(designMotionMsgs[0].content.text).toContain("wing_slam");
+    expect(designMotionMsgs[0].content.text).toContain("Heavy aerial wing slam");
+    expect(designMotionMsgs[0].content.text).toContain("Weighty boss feel at 60fps");
+
+    const refineMotionPrompt = await mcpCall("prompts/get", {
+      name: "refine_motion_from_feedback",
+      arguments: {
+        characterId: "enemy_dragon",
+        animationName: "idle",
+        feedback: "動きがロボットっぽくて硬い",
+      },
+    });
+    const refineMotionMsgs = refineMotionPrompt.result?.messages as Array<{
+      role: string;
+      content: { type: string; text: string };
+    }>;
+    expect(refineMotionMsgs[0].role).toBe("user");
+    expect(refineMotionMsgs[0].content.text).toContain("Crimson Wyvern");
+    expect(refineMotionMsgs[0].content.text).toContain("idle");
+    expect(refineMotionMsgs[0].content.text).toContain("stiff_robotic_linear");
+
+    const missingMotionGoal = await mcpCall("prompts/get", {
+      name: "design_natural_motion",
+      arguments: { characterId: "enemy_dragon" },
+    });
+    expect(missingMotionGoal.error?.code).toBe(-32602);
+
+    const missingRefineFeedback = await mcpCall("prompts/get", {
+      name: "refine_motion_from_feedback",
+      arguments: { characterId: "enemy_dragon", animationName: "idle" },
+    });
+    expect(missingRefineFeedback.error?.code).toBe(-32602);
+
+    const unknownCharPrompt = await mcpCall("prompts/get", {
+      name: "design_natural_motion",
+      arguments: { characterId: "missing_char", motionGoal: "slash" },
+    });
+    expect(unknownCharPrompt.error?.code).toBe(-32602);
+
     const unknownPrompt = await mcpCall("prompts/get", {
       name: "nonexistent_prompt",
       arguments: {},
     });
     expect(unknownPrompt.error?.code).toBe(-32602);
+  });
+
+  it("returns motion craft guide, feedback recipes, and character/animation context via get_motion_craft_guide", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    dragon.animations.idle.boneTracks = {
+      root: [{ frame: 0, x: 0, y: 0, rot: 0, sx: 1, sy: 1 }],
+      wing: [{ frame: 0, x: 10, y: 20, rot: -15, sx: 1, sy: 1, ease: "cubic-in-out" }],
+    };
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const callGuide = async (args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_motion_craft_guide", arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: {
+            guideUri: string;
+            conventionsSummary: {
+              coordinateSpace: string;
+              easingValues: string[];
+              defaultFps: number;
+            };
+            feedbackRecipes: Array<{ id: string }>;
+            matchedFeedbackRecipes?: Array<{ id: string }>;
+            visualCritiqueRubric: { criteria: Array<{ id: string }> };
+            characterBrief?: {
+              characterId: string;
+              bones: Array<{ id: string }>;
+              existingAnimations: string[];
+            };
+            animationBrief?: {
+              animationName: string;
+              durationFrames: number;
+              loop: boolean;
+              usedBoneIds: string[];
+            };
+          };
+        };
+      };
+    };
+
+    const generic = await callGuide({});
+    expect(generic.result.isError).not.toBe(true);
+    const genericText = generic.result.content[0].text;
+    expect(genericText).toContain("Two-Stage Workflow");
+    expect(genericText).toContain("cubic-in");
+    expect(genericText).toContain("cubic-out");
+    expect(genericText).toContain("cubic-in-out");
+    expect(genericText).toContain("stepped");
+    expect(genericText).toContain("Visual Critique Rubric");
+    expect(generic.result.structuredContent?.guideUri).toBe(
+      "motion-editor://guides/motion-craft",
+    );
+    expect(generic.result.structuredContent?.conventionsSummary.defaultFps).toBe(60);
+    expect(generic.result.structuredContent?.conventionsSummary.easingValues).toEqual([
+      "linear",
+      "stepped",
+      "cubic-in",
+      "cubic-out",
+      "cubic-in-out",
+    ]);
+    expect(generic.result.structuredContent?.feedbackRecipes.length).toBeGreaterThanOrEqual(9);
+    expect(generic.result.structuredContent?.visualCritiqueRubric.criteria).toHaveLength(4);
+    expect(generic.result.structuredContent?.characterBrief).toBeUndefined();
+
+    const contextual = await callGuide({
+      characterId: "enemy_dragon",
+      animationName: "idle",
+      feedback: "ロボットっぽくて硬いし、腕先の遅れがなくて迫力がない",
+    });
+    expect(contextual.result.isError).not.toBe(true);
+    const sc = contextual.result.structuredContent;
+    expect(sc?.characterBrief?.characterId).toBe("enemy_dragon");
+    expect(sc?.characterBrief?.bones.map((b) => b.id)).toEqual(["root", "wing"]);
+    expect(sc?.characterBrief?.existingAnimations).toContain("idle");
+    expect(sc?.animationBrief).toMatchObject({
+      animationName: "idle",
+      durationFrames: 40,
+      loop: true,
+      usedBoneIds: ["root", "wing"],
+    });
+    const matchedIds = sc?.matchedFeedbackRecipes?.map((r) => r.id) ?? [];
+    expect(matchedIds).toContain("stiff_robotic_linear");
+    expect(matchedIds).toContain("secondary_motion_lag_missing");
+    expect(matchedIds).toContain("weak_lacks_punch");
+    expect(contextual.result.content[0].text).toContain("Highlighted Feedback Recipes");
+
+    const missingChar = await callGuide({ characterId: "does_not_exist" });
+    expect(missingChar.result.isError).toBe(true);
+    expect(missingChar.result.content[0].text).toContain("Character not found");
   });
 });

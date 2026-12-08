@@ -962,3 +962,52 @@ dialog.dialog-compact {
 .remote-conflict-banner[hidden] {
   display: none;
 }
+
+.header-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.header-menu-btn {
+  min-width: 30px;
+  padding: 4px 8px;
+  font-size: 13px;
+  line-height: 1.1;
+}
+
+.header-menu-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+}
+
+.header-menu-dropdown[hidden] {
+  display: none;
+}
+
+.header-menu-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.header-menu-item:hover {
+  background: var(--panel-2);
+  border-color: var(--border);
+}

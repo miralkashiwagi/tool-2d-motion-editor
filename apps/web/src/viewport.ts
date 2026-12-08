@@ -483,8 +483,10 @@ function renderCharacterPose(
   frame: number,
   alpha: number,
   drawOverlays: boolean,
+  zoomScale = getState().zoom,
 ): void {
   const state = getState();
+  const safeZoom = Math.max(0.05, zoomScale);
   const { world, dir } = computeWorldBones(ch, anim, frame);
   const toScreen = (wx: number, wy: number): Point2D => ({
     x: wx * dir,
@@ -592,17 +594,17 @@ function renderCharacterPose(
       c2d.rotate((-wb.rot * dir * Math.PI) / 180);
       c2d.scale(wb.sx * dir, wb.sy);
       c2d.strokeStyle = "rgba(251, 191, 36, 0.9)";
-      c2d.lineWidth = 1.6 / state.zoom;
-      c2d.setLineDash([5 / state.zoom, 3 / state.zoom]);
+      c2d.lineWidth = 1.6 / safeZoom;
+      c2d.setLineDash([5 / safeZoom, 3 / safeZoom]);
       c2d.strokeRect(-px, -py, w, h);
       c2d.restore();
 
-      const arm = 14 / state.zoom;
-      const ringR = 9 / state.zoom;
+      const arm = 14 / safeZoom;
+      const ringR = 9 / safeZoom;
       c2d.save();
       c2d.translate(pos.x, pos.y);
       c2d.strokeStyle = "#0b0f17";
-      c2d.lineWidth = 3.5 / state.zoom;
+      c2d.lineWidth = 3.5 / safeZoom;
       c2d.beginPath();
       c2d.arc(0, 0, ringR, 0, Math.PI * 2);
       c2d.moveTo(-arm, 0);
@@ -612,7 +614,7 @@ function renderCharacterPose(
       c2d.stroke();
 
       c2d.strokeStyle = "#fbbf24";
-      c2d.lineWidth = 1.8 / state.zoom;
+      c2d.lineWidth = 1.8 / safeZoom;
       c2d.beginPath();
       c2d.arc(0, 0, ringR, 0, Math.PI * 2);
       c2d.moveTo(-arm, 0);
@@ -622,7 +624,7 @@ function renderCharacterPose(
       c2d.stroke();
 
       c2d.beginPath();
-      c2d.arc(0, 0, 3 / state.zoom, 0, Math.PI * 2);
+      c2d.arc(0, 0, 3 / safeZoom, 0, Math.PI * 2);
       c2d.fillStyle = "#fbbf24";
       c2d.fill();
       c2d.restore();
@@ -651,15 +653,15 @@ function renderCharacterPose(
           : "rgba(52, 211, 153, 0.22)";
       c2d.strokeStyle = isSelected ? "#fbbf24" : baseColor;
       c2d.lineWidth = isSelected
-        ? 2.2 / state.zoom
+        ? 2.2 / safeZoom
         : isBoxMode
-          ? 1.8 / state.zoom
+          ? 1.8 / safeZoom
           : 1.5;
       c2d.fillRect(-bw / 2, -bh / 2, bw, bh);
       c2d.strokeRect(-bw / 2, -bh / 2, bw, bh);
 
       if (isSelected) {
-        const hs = 7 / state.zoom;
+        const hs = 7 / safeZoom;
         const handleCoords: Array<[number, number]> = [
           [-bw / 2, -bh / 2],
           [0, -bh / 2],
@@ -672,13 +674,13 @@ function renderCharacterPose(
         ];
         c2d.fillStyle = "#fbbf24";
         c2d.strokeStyle = "#0b0f17";
-        c2d.lineWidth = 1.5 / state.zoom;
+        c2d.lineWidth = 1.5 / safeZoom;
         for (const [hx, hy] of handleCoords) {
           c2d.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
           c2d.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
         }
       } else if (isBoxMode) {
-        const dotR = 2.2 / state.zoom;
+        const dotR = 2.2 / safeZoom;
         const corners: Array<[number, number]> = [
           [-bw / 2, -bh / 2],
           [bw / 2, -bh / 2],
@@ -705,6 +707,163 @@ function renderCharacterPose(
   }
 }
 
+export interface RenderFrameOptions {
+  width: number;
+  height: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+  background?: string;
+  showGrid?: boolean;
+  showGround?: boolean;
+  showOverlay?: boolean;
+  compactOverlay?: boolean;
+}
+
+export function getPhaseNamesAtFrame(
+  anim: AnimationSpec,
+  frame: number,
+): string[] {
+  return (anim.phases ?? [])
+    .filter((p) => p.startFrame <= frame && frame <= p.endFrame)
+    .map((p) => (p.label || p.name).trim())
+    .filter(Boolean);
+}
+
+export function getViewportCssSize(): { width: number; height: number } | null {
+  const host = canvasEl?.parentElement ?? canvasEl;
+  if (!host) return null;
+  const rect = host.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return { width: rect.width, height: rect.height };
+}
+
+function drawViewportGridAndGround(
+  c2d: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  originX: number,
+  originY: number,
+  zoom: number,
+  showGrid: boolean,
+  showGround: boolean,
+): void {
+  if (showGrid) {
+    c2d.strokeStyle = "rgba(255,255,255,0.045)";
+    c2d.lineWidth = 1;
+    for (let gx = -600; gx <= 600; gx += 40) {
+      const x = originX + gx * zoom;
+      if (x < 0 || x > width) continue;
+      c2d.beginPath();
+      c2d.moveTo(x, 0);
+      c2d.lineTo(x, height);
+      c2d.stroke();
+    }
+    for (let gy = -400; gy <= 400; gy += 40) {
+      const y = originY + gy * zoom;
+      if (y < 0 || y > height) continue;
+      c2d.beginPath();
+      c2d.moveTo(0, y);
+      c2d.lineTo(width, y);
+      c2d.stroke();
+    }
+  }
+
+  if (showGround) {
+    c2d.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    c2d.lineWidth = 1;
+    c2d.beginPath();
+    c2d.moveTo(0, originY);
+    c2d.lineTo(width, originY);
+    c2d.stroke();
+  }
+}
+
+export function renderAnimationFrameToContext(
+  ctx: CanvasRenderingContext2D,
+  ch: CharacterSpec,
+  anim: AnimationSpec,
+  frame: number,
+  options: RenderFrameOptions,
+): void {
+  const {
+    width,
+    height,
+    zoom = 1,
+    panX = 0,
+    panY = 0,
+    background = "#0b0e14",
+    showGrid = true,
+    showGround = true,
+    showOverlay = true,
+    compactOverlay = false,
+  } = options;
+
+  ctx.save();
+  ctx.fillStyle = background;
+  ctx.fillRect(0, 0, width, height);
+
+  const originX = width * 0.5 + panX;
+  const originY = height * 0.72 + panY;
+
+  drawViewportGridAndGround(
+    ctx,
+    width,
+    height,
+    originX,
+    originY,
+    zoom,
+    showGrid,
+    showGround,
+  );
+
+  ctx.save();
+  ctx.translate(originX, originY);
+  ctx.scale(zoom, zoom);
+  renderCharacterPose(ctx, ch, anim, frame, 1.0, true, zoom);
+  ctx.restore();
+
+  if (showOverlay) {
+    const maxFrame = Math.max(0, anim.durationFrames - 1);
+    const phases = getPhaseNamesAtFrame(anim, frame);
+    const phaseSuffix = phases.length > 0 ? ` | ${phases.join(", ")}` : "";
+    const labelText = compactOverlay
+      ? `F${frame}${phaseSuffix}`
+      : `F${frame} / ${maxFrame}${phaseSuffix}`;
+
+    const fontSize = compactOverlay ? 11 : 14;
+    const padX = compactOverlay ? 6 : 10;
+    const padY = compactOverlay ? 4 : 6;
+    const margin = compactOverlay ? 6 : 12;
+
+    ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+    ctx.textBaseline = "top";
+    const textWidth = ctx.measureText(labelText).width;
+    const boxW = Math.min(Math.max(0, width - margin * 2), textWidth + padX * 2);
+    const boxH = fontSize + padY * 2;
+
+    ctx.fillStyle = "rgba(11, 14, 20, 0.78)";
+    ctx.fillRect(margin, margin, boxW, boxH);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(
+      margin + 0.5,
+      margin + 0.5,
+      Math.max(0, boxW - 1),
+      Math.max(0, boxH - 1),
+    );
+    ctx.fillStyle = "#e6edf7";
+    ctx.fillText(
+      labelText,
+      margin + padX,
+      margin + padY,
+      Math.max(10, boxW - padX * 2),
+    );
+  }
+
+  ctx.restore();
+}
+
 export function renderViewport(): void {
   if (!canvasEl || !ctx2d || !canvasEl.parentElement) return;
   const state = getState();
@@ -727,31 +886,16 @@ export function renderViewport(): void {
   ctx2d.clearRect(0, 0, rect.width, rect.height);
 
   const origin = getOrigin(rect);
-
-  ctx2d.strokeStyle = "rgba(255,255,255,0.045)";
-  ctx2d.lineWidth = 1;
-  for (let gx = -600; gx <= 600; gx += 40) {
-    const x = origin.x + gx * state.zoom;
-    if (x < 0 || x > rect.width) continue;
-    ctx2d.beginPath();
-    ctx2d.moveTo(x, 0);
-    ctx2d.lineTo(x, rect.height);
-    ctx2d.stroke();
-  }
-  for (let gy = -400; gy <= 400; gy += 40) {
-    const y = origin.y + gy * state.zoom;
-    if (y < 0 || y > rect.height) continue;
-    ctx2d.beginPath();
-    ctx2d.moveTo(0, y);
-    ctx2d.lineTo(rect.width, y);
-    ctx2d.stroke();
-  }
-
-  ctx2d.strokeStyle = "rgba(148, 163, 184, 0.35)";
-  ctx2d.beginPath();
-  ctx2d.moveTo(0, origin.y);
-  ctx2d.lineTo(rect.width, origin.y);
-  ctx2d.stroke();
+  drawViewportGridAndGround(
+    ctx2d,
+    rect.width,
+    rect.height,
+    origin.x,
+    origin.y,
+    state.zoom,
+    true,
+    true,
+  );
 
   const { evalAnim, evalFrame, isSetup } = getEffectiveEvalTarget(anim);
   if (anim || isSetup) {

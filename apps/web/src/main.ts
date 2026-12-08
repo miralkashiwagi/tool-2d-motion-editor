@@ -18,6 +18,10 @@ import { patchHtml } from "./dom-patch";
 import { initExporter, openExportDialog, openImportDialog } from "./exporter";
 import { initInspector, renderInspector, renderLists } from "./inspector";
 import {
+  downloadAnimationVideo,
+  downloadContactSheetPng,
+} from "./mediaExporter";
+import {
   applyRemoteCharacter,
   applyRemoteCharacterDeleted,
   canRedo,
@@ -95,6 +99,11 @@ const saveBtn = requireEl<HTMLButtonElement>("saveBtn");
 const snapshotBtn = requireEl<HTMLButtonElement>("snapshotBtn");
 const workerStatusBadge = requireEl<HTMLElement>("workerStatusBadge");
 const connectionSettingsBtn = requireEl<HTMLButtonElement>("connectionSettingsBtn");
+const exportVideoBtn = requireEl<HTMLButtonElement>("exportVideoBtn");
+const exportContactSheetBtn = requireEl<HTMLButtonElement>("exportContactSheetBtn");
+const headerMenu = requireEl<HTMLElement>("headerMenu");
+const headerMenuBtn = requireEl<HTMLButtonElement>("headerMenuBtn");
+const headerMenuDropdown = requireEl<HTMLElement>("headerMenuDropdown");
 
 const charArchetypeBadge = requireEl<HTMLElement>("charArchetypeBadge");
 const addBoneBtn = requireEl<HTMLButtonElement>("addBoneBtn");
@@ -825,6 +834,69 @@ zipFileInput.addEventListener("change", async () => {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     window.alert(`ZIPインポートエラー: ${msg}`);
+  }
+});
+
+function setHeaderMenuOpen(open: boolean): void {
+  headerMenuDropdown.hidden = !open;
+  headerMenuBtn.setAttribute("aria-expanded", String(open));
+}
+
+headerMenuBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setHeaderMenuOpen(headerMenuDropdown.hidden);
+});
+
+headerMenuDropdown.addEventListener("click", (e) => {
+  const target = e.target;
+  if (target instanceof HTMLElement && target.closest(".header-menu-item")) {
+    setHeaderMenuOpen(false);
+  }
+});
+
+document.addEventListener("click", (e) => {
+  if (headerMenuDropdown.hidden) return;
+  const target = e.target;
+  if (target instanceof Node && !headerMenu.contains(target)) {
+    setHeaderMenuOpen(false);
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !headerMenuDropdown.hidden) {
+    setHeaderMenuOpen(false);
+    headerMenuBtn.focus();
+  }
+});
+
+const defaultExportVideoLabel = exportVideoBtn.textContent?.trim() || "動画出力";
+exportVideoBtn.addEventListener("click", () => {
+  void (async () => {
+    exportVideoBtn.disabled = true;
+    exportVideoBtn.textContent = "録画中... (0%)";
+    try {
+      await downloadAnimationVideo({
+        onProgress: (progress) => {
+          const pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+          exportVideoBtn.textContent = `録画中... (${pct}%)`;
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      window.alert(`動画出力エラー: ${msg}`);
+    } finally {
+      exportVideoBtn.disabled = false;
+      exportVideoBtn.textContent = defaultExportVideoLabel;
+    }
+  })();
+});
+
+exportContactSheetBtn.addEventListener("click", () => {
+  try {
+    downloadContactSheetPng();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    window.alert(`コンタクトシート出力エラー: ${msg}`);
   }
 });
 

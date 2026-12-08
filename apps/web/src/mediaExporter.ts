@@ -1,0 +1,349 @@
+import type { AnimationSpec } from "@motion-editor/shared";
+import { getAnim, getChar, getState } from "./store";
+import {
+  getPhaseNamesAtFrame,
+  getViewportCssSize,
+  renderAnimationFrameToContext,
+} from "./viewport";
+
+export { getPhaseNamesAtFrame };
+
+const VIDEO_MIME_CANDIDATES: ReadonlyArray<{
+  mimeType: string;
+  ext: "mp4" | "webm";
+}> = [
+  { mimeType: "video/mp4;codecs=avc1.42E01E", ext: "mp4" },
+  { mimeType: "video/mp4", ext: "mp4" },
+  { mimeType: "video/webm;codecs=vp9", ext: "webm" },
+  { mimeType: "video/webm;codecs=vp8", ext: "webm" },
+  { mimeType: "video/webm", ext: "webm" },
+];
+
+export function pickSupportedVideoMimeType(
+  isTypeSupported: (mime: string) => boolean,
+): { mimeType: string; ext: "mp4" | "webm" } | null {
+  for (const candidate of VIDEO_MIME_CANDIDATES) {
+    try {
+      if (isTypeSupported(candidate.mimeType)) {
+        return { mimeType: candidate.mimeType, ext: candidate.ext };
+      }
+    } catch {
+      // Ignore probe errors from strict implementations and check next codec.
+    }
+  }
+  return null;
+}
+
+export function selectContactSheetFrames(
+  anim: AnimationSpec,
+  maxFrames = 16,
+): number[] {
+  const durationFrames = Math.floor(Number(anim.durationFrames) || 0);
+  if (durationFrames <= 1 || maxFrames <= 1) {
+    return [0];
+  }
+
+  const limit = Math.max(2, Math.floor(maxFrames));
+  const lastFrame = durationFrames - 1;
+  const candidates = new Set<number>([0, lastFrame]);
+
+  const addCandidate = (rawFrame: number) => {
+    if (!Number.isFinite(rawFrame)) return;
+    const clamped = Math.max(0, Math.min(lastFrame, Math.round(rawFrame)));
+    candidates.add(clamped);
+  };
+
+  for (const keys of Object.values(anim.boneTracks ?? {})) {
+    for (const k of keys ?? []) {
+      addCandidate(k.frame);
+    }
+  }
+  for (const keys of Object.values(anim.meshTracks ?? {})) {
+    for (const k of keys ?? []) {
+      addCandidate(k.frame);
+    }
+  }
+  for (const keys of Object.values(anim.slotOrderTracks ?? {})) {
+    for (const k of keys ?? []) {
+      addCandidate(k.frame);
+    }
+  }
+  for (const box of anim.boxes ?? []) {
+    for (const k of box.keys ?? []) {
+      addCandidate(k.frame);
+    }
+  }
+  for (const ev of anim.events ?? []) {
+    addCandidate(ev.frame);
+  }
+  for (const phase of anim.phases ?? []) {
+    addCandidate(phase.startFrame);
+    addCandidate(phase.endFrame);
+  }
+
+  const minTarget = Math.min(durationFrames, limit, 8);
+  if (candidates.size < minTarget && minTarget >= 2) {
+    for (let i = 0; i < minTarget; i++) {
+      if (candidates.size >= limit) break;
+      const sampled = Math.round((i * lastFrame) / (minTarget - 1));
+      candidates.add(sampled);
+    }
+  }
+
+  const sorted = Array.from(candidates).sort((a, b) => a - b);
+  if (sorted.length <= limit) {
+    return sorted;
+  }
+
+  const thinned: number[] = [];
+  for (let i = 0; i < limit; i++) {
+    const idx = Math.round((i * (sorted.length - 1)) / (limit - 1));
+    thinned.push(sorted[idx]);
+  }
+  return thinned;
+}
+
+function clampEven(value: number, min: number, max: number): number {
+  const clamped = Math.max(min, Math.min(max, Math.round(value)));
+  if (clamped % 2 === 0) return clamped;
+  return clamped - 1 >= min ? clamped - 1 : clamped + 1;
+}
+
+function triggerDownloadUrl(url: string, filename: string, revokeAfterMs?: number): void {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  if (revokeAfterMs !== undefined) {
+    window.setTimeout(() => URL.revokeObjectURL(url), revokeAfterMs);
+  }
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  triggerDownloadUrl(url, filename, 1000);
+}
+
+export async function downloadAnimationVideo(options?: {
+  onProgress?: (progress: number) => void;
+}): Promise<void> {
+  const ch = getChar();
+  const state = getState();
+  const anim = getAnim(ch);
+  if (!anim) {
+    throw new Error("エクスポート対象のアニメーションがありません。");
+  }
+
+  if (typeof document === "undefined" || typeof MediaRecorder === "undefined") {
+    throw new Error("このブラウザは MediaRecorder による動画録画に対応していません。");
+  }
+
+  const canvas = document.createElement("canvas");
+  if (typeof canvas.captureStream !== "function") {
+    throw new Error("このブラウザは canvas.captureStream による動画録画に対応していません。");
+  }
+
+  const picked = pickSupportedVideoMimeType((mime) =>
+    MediaRecorder.isTypeSupported(mime),
+  );
+  if (!picked) {
+    throw new Error(
+      "対応する動画コーデック (MP4 / WebM) が見つかりませんでした。",
+    );
+  }
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("2D Canvas コンテキストの初期化に失敗しました。");
+  }
+
+  const vpSize = getViewportCssSize();
+  const width = vpSize ? clampEven(vpSize.width, 640, 1280) : 800;
+  const height = vpSize ? clampEven(vpSize.height, 480, 720) : 600;
+  canvas.width = width;
+  canvas.height = height;
+
+  const zoom = state.zoom;
+  const panX = state.pan.x;
+  const panY = state.pan.y;
+  const fps = Math.max(1, Number(ch.fps) || 60);
+  const maxFrame = Math.max(0, anim.durationFrames - 1);
+  const frameMs = 1000 / fps;
+
+  const renderFrame = (frame: number) => {
+    renderAnimationFrameToContext(ctx, ch, anim, frame, {
+      width,
+      height,
+      zoom,
+      panX,
+      panY,
+      showGrid: true,
+      showGround: true,
+      showOverlay: true,
+      compactOverlay: false,
+    });
+  };
+
+  renderFrame(0);
+  options?.onProgress?.(0);
+
+  const stream = canvas.captureStream(fps);
+  const chunks: BlobPart[] = [];
+  const recorder = new MediaRecorder(stream, {
+    mimeType: picked.mimeType,
+    videoBitsPerSecond: 4_000_000,
+  });
+
+  const recordingFinished = new Promise<Blob>((resolve, reject) => {
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        chunks.push(ev.data);
+      }
+    };
+    recorder.onerror = () => {
+      reject(new Error("動画録画中にエラーが発生しました。"));
+    };
+    recorder.onstop = () => {
+      resolve(new Blob(chunks, { type: picked.mimeType }));
+    };
+  });
+
+  try {
+    recorder.start();
+
+    if (maxFrame === 0) {
+      options?.onProgress?.(1);
+    } else {
+      const startTime = performance.now();
+      let lastRenderedFrame = 0;
+
+      await new Promise<void>((resolve) => {
+        const tick = (now: number) => {
+          const elapsed = now - startTime;
+          const targetFrame = Math.min(maxFrame, Math.floor(elapsed / frameMs));
+          if (targetFrame !== lastRenderedFrame) {
+            lastRenderedFrame = targetFrame;
+            renderFrame(targetFrame);
+          }
+          options?.onProgress?.(Math.min(1, targetFrame / maxFrame));
+          if (targetFrame >= maxFrame) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+    }
+
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 120);
+    });
+
+    if (recorder.state !== "inactive") {
+      recorder.stop();
+    }
+
+    const blob = await recordingFinished;
+    triggerBlobDownload(blob, `${ch.id}_${state.activeAnimName}.${picked.ext}`);
+  } finally {
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+  }
+}
+
+export function downloadContactSheetPng(maxFrames = 16): void {
+  const ch = getChar();
+  const state = getState();
+  const anim = getAnim(ch);
+  if (!anim) {
+    throw new Error("エクスポート対象のアニメーションがありません。");
+  }
+
+  const frames = selectContactSheetFrames(anim, maxFrames);
+  const cols = Math.min(4, frames.length);
+  const rows = Math.ceil(frames.length / cols);
+  const headerHeight = 42;
+  const cellW = 360;
+  const cellH = 270;
+  const sheetW = cols * cellW;
+  const sheetH = headerHeight + rows * cellH;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = sheetW;
+  canvas.height = sheetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("2D Canvas コンテキストの初期化に失敗しました。");
+  }
+
+  ctx.fillStyle = "#0b0e14";
+  ctx.fillRect(0, 0, sheetW, sheetH);
+
+  ctx.fillStyle = "#171c25";
+  ctx.fillRect(0, 0, sheetW, headerHeight);
+  ctx.strokeStyle = "#2c3648";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, headerHeight - 0.5);
+  ctx.lineTo(sheetW, headerHeight - 0.5);
+  ctx.stroke();
+
+  const fps = Math.max(1, Number(ch.fps) || 60);
+  const headerText = `${ch.name} (${ch.id}) / ${state.activeAnimName}  |  ${anim.durationFrames} frames @ ${fps} fps  |  facing: ${ch.facing}  |  ${frames.length} frames shown`;
+  ctx.fillStyle = "#e6edf7";
+  ctx.font = "600 13px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.fillText(headerText, 14, headerHeight / 2, sheetW - 28);
+
+  const vpSize = getViewportCssSize();
+  const scaleRatio = vpSize
+    ? Math.min(cellW / vpSize.width, cellH / vpSize.height)
+    : Math.min(cellW / 800, cellH / 600);
+  const cellZoom = state.zoom * scaleRatio;
+  const cellPanX = state.pan.x * scaleRatio;
+  const cellPanY = state.pan.y * scaleRatio;
+
+  for (let i = 0; i < frames.length; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = col * cellW;
+    const y = headerHeight + row * cellH;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, cellW, cellH);
+    ctx.clip();
+    ctx.translate(x, y);
+    renderAnimationFrameToContext(ctx, ch, anim, frames[i], {
+      width: cellW,
+      height: cellH,
+      zoom: cellZoom,
+      panX: cellPanX,
+      panY: cellPanY,
+      showGrid: true,
+      showGround: true,
+      showOverlay: true,
+      compactOverlay: true,
+    });
+    ctx.restore();
+
+    ctx.strokeStyle = "#2c3648";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, cellW - 1, cellH - 1);
+  }
+
+  const filename = `${ch.id}_${state.activeAnimName}_contact_sheet.png`;
+  if (typeof canvas.toBlob === "function") {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        triggerBlobDownload(blob, filename);
+      } else {
+        triggerDownloadUrl(canvas.toDataURL("image/png"), filename);
+      }
+    }, "image/png");
+  } else {
+    triggerDownloadUrl(canvas.toDataURL("image/png"), filename);
+  }
+}

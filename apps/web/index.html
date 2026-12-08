@@ -39,12 +39,28 @@
             ローカルモード
           </span>
           <button id="connectionSettingsBtn">接続設定</button>
-          <button id="importZipBtn">ZIP 一括インポート</button>
-          <input type="file" id="zipFileInput" accept=".zip,application/zip" hidden />
-          <button id="exportJsonBtn">JSON＋要約 出力</button>
-          <button id="importJsonBtn">JSON インポート</button>
+          <button id="exportVideoBtn" title="現在のモーションをフレーム番号付き動画として録画・ダウンロード">動画出力</button>
+          <button id="exportContactSheetBtn" title="主要フレームをフレーム番号付きグリッド画像(PNG)としてダウンロード">コンタクトシート</button>
           <button id="saveBtn">保存</button>
           <button id="snapshotBtn" title="現在の調整内容を保存してAI比較用スナップショットを作成">AI用スナップショット</button>
+          <div class="header-menu" id="headerMenu">
+            <button
+              id="headerMenuBtn"
+              class="header-menu-btn"
+              type="button"
+              aria-label="インポート・エクスポートメニュー"
+              aria-expanded="false"
+              aria-haspopup="menu"
+            >
+              ☰
+            </button>
+            <div id="headerMenuDropdown" class="header-menu-dropdown" role="menu" hidden>
+              <button id="importZipBtn" class="header-menu-item" type="button" role="menuitem">ZIP 一括インポート</button>
+              <input type="file" id="zipFileInput" accept=".zip,application/zip" hidden />
+              <button id="exportJsonBtn" class="header-menu-item" type="button" role="menuitem">JSON＋要約 出力</button>
+              <button id="importJsonBtn" class="header-menu-item" type="button" role="menuitem">JSON インポート</button>
+            </div>
+          </div>
         </div>
       </header>
 

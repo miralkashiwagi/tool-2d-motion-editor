@@ -34,6 +34,12 @@ import {
   PART_IMAGE_GUIDE_URI,
 } from "./imageGuide";
 import {
+  buildDesignNaturalMotionPromptText,
+  buildMotionCraftGuideData,
+  buildRefineMotionFeedbackPromptText,
+  MOTION_CRAFT_GUIDE_URI,
+} from "./motionGuide";
+import {
   attachPartAsset,
   createSnapshot,
   getAnimation,
@@ -77,6 +83,7 @@ const MCP_INSTRUCTIONS = [
   "- Animations: Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, upsert_mesh_keyframes) automatically create missing target animations by animationName.",
   "- Part images: Register part images via upload_part_asset (if inline SVG or data:image/... is passed to upsert_character parts[id].src, it is automatically stored as an asset with r2Key).",
   "- Image creation guidance: Before creating/generating part images or writing image-generation prompts, call get_image_creation_guide (or read motion-editor://guides/part-image-creation). Art style is unconstrained; parts require transparent backgrounds, neutral bind pose, and joint overlap margins.",
+  "- Motion craft & feedback guidance: Before authoring a new animation or refining unnatural motion from user feedback, video, or contact sheet, call get_motion_craft_guide (or read motion-editor://guides/motion-craft) for easing, anticipation, overlap/lag, and feedback-to-keyframe recipes.",
   "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
 ].join("\n");
 
@@ -346,6 +353,32 @@ const MCP_TOOLS = [
           type: "string",
           description:
             "Optional art style / taste description. Leave omitted when unspecified so the user's or project's own style is followed without restriction.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_motion_craft_guide",
+    description:
+      "Return 2-stage natural 2D motion authoring principles (easing, anticipation, overshoot, 2-4f overlap/lag, grounding, squash/stretch), feedback-to-keyframe translation recipes, visual critique rubric for videos/contact sheets, and optional character/animation/feedback context.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: {
+          type: "string",
+          description:
+            "Optional character ID to include rig hierarchy, bindPose, slots/meshes, and existing animation names.",
+        },
+        animationName: {
+          type: "string",
+          description:
+            "Optional target animation name to include current durationFrames, loop, phases, and used bone/mesh tracks if present.",
+        },
+        feedback: {
+          type: "string",
+          description:
+            "Optional user or visual critique feedback (Japanese or English) to highlight matching parameter-adjustment recipes.",
         },
       },
       additionalProperties: false,
@@ -2895,6 +2928,57 @@ async function handleGetImageCreationGuide(
   }
 }
 
+async function handleGetMotionCraftGuide(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  if (args.characterId !== undefined && typeof args.characterId !== "string") {
+    return toolError("characterId must be a string.");
+  }
+  if (args.animationName !== undefined && typeof args.animationName !== "string") {
+    return toolError("animationName must be a string.");
+  }
+  if (args.feedback !== undefined && typeof args.feedback !== "string") {
+    return toolError("feedback must be a string.");
+  }
+
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const animationName =
+    typeof args.animationName === "string" ? args.animationName.trim() : "";
+  const feedback =
+    typeof args.feedback === "string" ? args.feedback.trim() : undefined;
+
+  let character: CharacterSpec | undefined;
+  if (characterId) {
+    const loaded = await getCharacter(env, characterId);
+    if (!loaded) {
+      return toolError(`Character not found: ${characterId}`);
+    }
+    character = loaded;
+  }
+
+  let animation: AnimationSpec | undefined;
+  if (character && animationName) {
+    animation =
+      (await getAnimation(env, character.id, animationName)) ??
+      character.animations?.[animationName];
+  }
+
+  const guide = buildMotionCraftGuideData({
+    character,
+    animationName: animationName || undefined,
+    animation,
+    feedback: feedback || undefined,
+  });
+
+  return toolSuccess(
+    guide.markdown,
+    guide as unknown as Record<string, unknown>,
+    { omitJsonContent: true },
+  );
+}
+
 async function dispatchToolCall(
   env: Env,
   name: string,
@@ -2907,6 +2991,8 @@ async function dispatchToolCall(
       return handleGetSchemaGuide();
     case "get_image_creation_guide":
       return handleGetImageCreationGuide(env, args);
+    case "get_motion_craft_guide":
+      return handleGetMotionCraftGuide(env, args);
     case "upsert_character":
       return handleUpsertCharacter(env, args);
     case "get_character_rig":
@@ -2940,6 +3026,13 @@ const MCP_RESOURCES = [
     name: "Part Image Creation Guide",
     description:
       "Style-agnostic technical guidelines, asset limits, and reusable English/Japanese prompt templates for creating 2D motion editor character part images.",
+    mimeType: "text/markdown",
+  },
+  {
+    uri: MOTION_CRAFT_GUIDE_URI,
+    name: "Motion Craft & Feedback Guide",
+    description:
+      "2-stage natural 2D motion design workflow, easing/anticipation/overshoot/overlap principles, feedback-to-keyframe translation recipes, and visual critique rubric.",
     mimeType: "text/markdown",
   },
 ] as const;
@@ -2995,6 +3088,55 @@ const MCP_PROMPTS = [
         description:
           "Optional art style / taste description (unconstrained when omitted).",
         required: false,
+      },
+    ],
+  },
+  {
+    name: "design_natural_motion",
+    description:
+      "Design and author a natural 2D animation using a 2-stage workflow (verbal phase/root/grounding design -> parent-local absolute keyframes with easing, anticipation, overshoot, and overlap/lag).",
+    arguments: [
+      {
+        name: "characterId",
+        description: "Target character ID.",
+        required: true,
+      },
+      {
+        name: "motionGoal",
+        description: "What motion to create and how it should feel (e.g. heavy overhead slash, snappy idle breath).",
+        required: true,
+      },
+      {
+        name: "animationName",
+        description: "Optional target animation name.",
+        required: false,
+      },
+      {
+        name: "styleNotes",
+        description: "Optional timing, weight, or style notes.",
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "refine_motion_from_feedback",
+    description:
+      "Diagnose and refine an existing animation from user feedback, video, or contact sheet using the 4-criteria visual rubric and feedback-to-keyframe recipes.",
+    arguments: [
+      {
+        name: "characterId",
+        description: "Target character ID.",
+        required: true,
+      },
+      {
+        name: "animationName",
+        description: "Target animation name to refine.",
+        required: true,
+      },
+      {
+        name: "feedback",
+        description: "User feedback or visual critique observations (Japanese or English).",
+        required: true,
       },
     ],
   },
@@ -3110,6 +3252,23 @@ export async function handleMcpRequest(
       );
     }
 
+    if (uri === MOTION_CRAFT_GUIDE_URI) {
+      const guide = buildMotionCraftGuideData();
+      return jsonRpcSuccess(
+        id,
+        {
+          contents: [
+            {
+              uri,
+              mimeType: "text/markdown",
+              text: guide.markdown,
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
     const charMatch = /^motion-editor:\/\/characters\/([^/]+)\/image-guide$/.exec(
       uri,
     );
@@ -3193,6 +3352,50 @@ export async function handleMcpRequest(
         corsHeaders,
       );
     }
+    if (
+      promptArgs.animationName !== undefined &&
+      typeof promptArgs.animationName !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: animationName must be a string",
+        corsHeaders,
+      );
+    }
+    if (
+      promptArgs.motionGoal !== undefined &&
+      typeof promptArgs.motionGoal !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: motionGoal must be a string",
+        corsHeaders,
+      );
+    }
+    if (
+      promptArgs.styleNotes !== undefined &&
+      typeof promptArgs.styleNotes !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: styleNotes must be a string",
+        corsHeaders,
+      );
+    }
+    if (
+      promptArgs.feedback !== undefined &&
+      typeof promptArgs.feedback !== "string"
+    ) {
+      return jsonRpcError(
+        id,
+        -32602,
+        "Invalid params: feedback must be a string",
+        corsHeaders,
+      );
+    }
 
     const characterId =
       typeof promptArgs.characterId === "string"
@@ -3204,6 +3407,22 @@ export async function handleMcpRequest(
       typeof promptArgs.artStyle === "string"
         ? promptArgs.artStyle.trim()
         : undefined;
+    const animationName =
+      typeof promptArgs.animationName === "string"
+        ? promptArgs.animationName.trim()
+        : "";
+    const motionGoal =
+      typeof promptArgs.motionGoal === "string"
+        ? promptArgs.motionGoal.trim()
+        : "";
+    const styleNotes =
+      typeof promptArgs.styleNotes === "string"
+        ? promptArgs.styleNotes.trim()
+        : undefined;
+    const feedback =
+      typeof promptArgs.feedback === "string"
+        ? promptArgs.feedback.trim()
+        : "";
 
     if (promptName === "create_part_image_prompt") {
       if (promptArgs.partId !== undefined && !characterId) {
@@ -3291,6 +3510,116 @@ export async function handleMcpRequest(
         id,
         {
           description: `Part asset creation plan for ${character.name}`,
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text },
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    if (promptName === "design_natural_motion") {
+      if (!characterId) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: characterId is required",
+          corsHeaders,
+        );
+      }
+      if (!motionGoal) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: motionGoal is required",
+          corsHeaders,
+        );
+      }
+      const character = await getCharacter(env, characterId);
+      if (!character) {
+        return jsonRpcError(
+          id,
+          -32602,
+          `Invalid params: Character not found: ${characterId}`,
+          corsHeaders,
+        );
+      }
+
+      const text = buildDesignNaturalMotionPromptText({
+        character,
+        animationName: animationName || undefined,
+        motionGoal,
+        styleNotes: styleNotes || undefined,
+      });
+
+      return jsonRpcSuccess(
+        id,
+        {
+          description: `Natural 2D motion design workflow for ${character.name}`,
+          messages: [
+            {
+              role: "user",
+              content: { type: "text", text },
+            },
+          ],
+        },
+        corsHeaders,
+      );
+    }
+
+    if (promptName === "refine_motion_from_feedback") {
+      if (!characterId) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: characterId is required",
+          corsHeaders,
+        );
+      }
+      if (!animationName) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: animationName is required",
+          corsHeaders,
+        );
+      }
+      if (!feedback) {
+        return jsonRpcError(
+          id,
+          -32602,
+          "Invalid params: feedback is required",
+          corsHeaders,
+        );
+      }
+      const character = await getCharacter(env, characterId);
+      if (!character) {
+        return jsonRpcError(
+          id,
+          -32602,
+          `Invalid params: Character not found: ${characterId}`,
+          corsHeaders,
+        );
+      }
+      const animation =
+        (await getAnimation(env, characterId, animationName)) ??
+        character.animations?.[animationName] ??
+        null;
+
+      const text = buildRefineMotionFeedbackPromptText({
+        character,
+        animationName,
+        animation,
+        feedback,
+      });
+
+      return jsonRpcSuccess(
+        id,
+        {
+          description: `Refine ${character.name}/${animationName} from feedback`,
           messages: [
             {
               role: "user",
