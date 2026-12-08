@@ -702,40 +702,24 @@ describe("M4 end-to-end integration flow", () => {
     expect(typeof revisionId).toBe("string");
     expect(revisionId.length).toBeGreaterThan(0);
 
-    const boneUpsert = await callMcpTool(env, "upsert_bone_keyframes", {
+    const opsResult = await callMcpTool(env, "apply_motion_ops", {
       characterId: "sky_wyvern",
       animationName: "dive_attack",
-      keyframes: [
-        { boneId: "core_root", frame: 0, x: 0, y: 0, rot: 0 },
-        { boneId: "core_root", frame: 12, x: 20, y: -12, rot: 10, ease: "cubic-out" },
-        { boneId: "wing_r", frame: 0, rot: -65, ease: "cubic-in" },
-        { boneId: "wing_r", frame: 12, rot: 55, ease: "cubic-out" },
-        { boneId: "tail_tip", frame: 12, rot: -30, ease: "linear" },
-        { boneId: "nonexistent_arm", frame: 12, rot: 90 },
-      ],
-    });
-    expect(boneUpsert.structuredContent.updatedCount).toBe(5);
-    expect(boneUpsert.structuredContent.skippedCount).toBe(1);
-    const boneWarnings = boneUpsert.structuredContent.warnings as string[];
-    expect(boneWarnings).toHaveLength(1);
-    expect(boneWarnings[0]).toContain("nonexistent_arm");
-    const updatedBoneTracks = boneUpsert.structuredContent.boneTracks as Record<
-      string,
-      Array<{ frame: number; rot: number; _aiEdited?: boolean }>
-    >;
-    expect(updatedBoneTracks.wing_r.every((k) => k._aiEdited === true)).toBe(true);
-
-    const meshUpsert = await callMcpTool(env, "upsert_mesh_keyframes", {
-      characterId: "sky_wyvern",
-      animationName: "dive_attack",
-      keyframes: [
+      ops: [
+        { op: "upsert_bone_key", boneId: "core_root", frame: 0, x: 0, y: 0, rot: 0 },
+        { op: "upsert_bone_key", boneId: "core_root", frame: 12, x: 20, y: -12, rot: 10, ease: "cubic-out" },
+        { op: "upsert_bone_key", boneId: "wing_r", frame: 0, rot: -65, ease: "cubic-in" },
+        { op: "upsert_bone_key", boneId: "wing_r", frame: 12, rot: 55, ease: "cubic-out" },
+        { op: "upsert_bone_key", boneId: "tail_tip", frame: 12, rot: -30, ease: "linear" },
         {
+          op: "upsert_mesh_key",
           slotId: "slot_wing",
           frame: 0,
           ease: "linear",
           offsets: [{ c: 3, r: 0, dx: 0, dy: 0 }],
         },
         {
+          op: "upsert_mesh_key",
           slotId: "slot_wing",
           frame: 12,
           ease: "linear",
@@ -744,43 +728,55 @@ describe("M4 end-to-end integration flow", () => {
             { c: 3, r: 3, dx: 16, dy: 20 },
           ],
         },
+        { op: "set_meta", durationFrames: 40, loop: false },
+        {
+          op: "set_phases",
+          phases: [
+            { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 11 },
+            { name: "active", label: "発生", startFrame: 12, endFrame: 21 },
+            { name: "recovery", label: "硬直", startFrame: 22, endFrame: 39 },
+          ],
+        },
+        {
+          op: "upsert_box",
+          id: "hitbox_dive_wing",
+          type: "hitbox",
+          boneId: "wing_r",
+          startFrame: 12,
+          endFrame: 21,
+          x: 24,
+          y: -16,
+          w: 110,
+          h: 72,
+          payload: { damage: 35, knockbackX: 16, hitstopFrames: 5 },
+        },
+        { op: "upsert_event", frame: 12, name: "play_se", params: { cue: "wyvern_wing_dive" } },
+        { op: "upsert_event", frame: 14, name: "spawn_vfx", params: { id: "wind_slash" } },
       ],
     });
-    expect(meshUpsert.structuredContent.updatedCount).toBe(2);
-    const updatedMeshTracks = meshUpsert.structuredContent.meshTracks as Record<
-      string,
-      Array<{ frame: number; _aiEdited?: boolean }>
-    >;
-    expect(updatedMeshTracks.slot_wing.every((k) => k._aiEdited === true)).toBe(
-      true,
-    );
+    expect(opsResult.content).toHaveLength(1);
+    expect(opsResult.structuredContent.appliedCount).toBe(12);
 
-    await callMcpTool(env, "set_attack_window", {
+    const inspect12 = await callMcpTool(env, "inspect_motion_frame", {
       characterId: "sky_wyvern",
       animationName: "dive_attack",
-      durationFrames: 40,
-      loop: false,
-      phases: [
-        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 11 },
-        { name: "active", label: "発生", startFrame: 12, endFrame: 21 },
-        { name: "recovery", label: "硬直", startFrame: 22, endFrame: 39 },
-      ],
-      hitbox: {
-        id: "hitbox_dive_wing",
-        boneId: "wing_r",
-        startFrame: 12,
-        endFrame: 21,
-        x: 24,
-        y: -16,
-        w: 110,
-        h: 72,
-        payload: { damage: 35, knockbackX: 16, hitstopFrames: 5 },
-      },
-      events: [
-        { frame: 12, name: "play_se", params: { cue: "wyvern_wing_dive" } },
-        { frame: 14, name: "spawn_vfx", params: { id: "wind_slash" } },
-      ],
+      frame: 12,
+      boneIds: ["core_root", "wing_r"],
     });
+    expect(inspect12.content).toHaveLength(1);
+    const inspectData = inspect12.structuredContent.inspection as {
+      bones: Array<{ boneId: string; world: { rot: number } }>;
+      activeBoxes: Array<{ id: string }>;
+    };
+    expect(inspectData.bones.map((b) => b.boneId)).toEqual(["core_root", "wing_r"]);
+    expect(inspectData.activeBoxes.map((b) => b.id)).toEqual(["hitbox_dive_wing"]);
+
+    const analyzeRes = await callMcpTool(env, "analyze_motion", {
+      characterId: "sky_wyvern",
+      animationName: "dive_attack",
+    });
+    expect(analyzeRes.content).toHaveLength(1);
+    expect((analyzeRes.structuredContent.analysis as { hitboxRanges: unknown[] }).hitboxRanges).toHaveLength(1);
 
     // 4. Simulate human editor adjustments via REST GET -> edit -> PUT
     const getAnimRes = await callWorker(

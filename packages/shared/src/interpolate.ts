@@ -162,6 +162,23 @@ export function computeWorldBones(
   return { world, dir };
 }
 
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export function computeBoneTipWorld(
+  wb: WorldBoneTransform,
+  length = wb.bone.length,
+): Point2D {
+  const rad = (wb.rot * Math.PI) / 180;
+  const scaledLen = length * (wb.sy || 1);
+  return {
+    x: wb.x - scaledLen * Math.sin(rad),
+    y: wb.y + scaledLen * Math.cos(rad),
+  };
+}
+
 export function sampleSlotZOrder(
   animation: AnimationSpec,
   slot: SlotSpec,

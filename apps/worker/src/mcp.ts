@@ -1,4 +1,6 @@
 import {
+  analyzeAnimation,
+  applyMotionOps,
   buildExportPayload,
   buildMotionSummary,
   createEmptyAnimation,
@@ -6,9 +8,11 @@ import {
   diffAnimations,
   diffCharacterRigs,
   EASINGS,
+  formatAnimationAnalysisText,
   formatAnimationDiffSummary,
+  formatPoseInspectionText,
   formatRigDiffMarkdown,
-  upsertMeshKeyframeOffsets,
+  inspectPoseAtFrame,
   type AnimationSpec,
   type BoneKeyframe,
   type BoneSpec,
@@ -20,6 +24,7 @@ import {
   type FacingDirection,
   type MeshVertexOffset,
   type MotionEvent,
+  type MotionOp,
   type PartSpec,
   type PhaseRange,
   type SlotOrderKeyframe,
@@ -76,15 +81,15 @@ const MCP_INSTRUCTIONS = [
   "- Coordinate system: y-up (character-local: +x is forward, +y is up, origin (0, 0) is at the character's feet).",
   "- Angle unit: deg (degrees, counter-clockwise CCW is positive).",
   "- Bones: bindPose (x, y, rot, sx, sy) is parent-bone local (NOT world coordinates). At rot=0, bone length extends along +Y (upward), which differs by 90 deg from +X-based tools like Spine.",
-  "- Keyframes: boneTracks and upsert_bone_keyframes values (x, y, rot, sx, sy) are parent-local ABSOLUTE values (NOT deltas from bindPose). Only omitted fields fall back to an existing keyframe at the same frame or the bone's bindPose.",
+  "- Keyframes: boneTracks and apply_motion_ops (upsert_bone_key) values (x, y, rot, sx, sy) are parent-local ABSOLUTE values (NOT deltas from bindPose). Only omitted fields fall back to an existing keyframe at the same frame or the bone's bindPose.",
   "- Part pivots: pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with image top-left origin (pivotX=0 left / 1 right, pivotY=0 top / 1 bottom).",
-  "- Mesh deformation: meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
-  "- Hitboxes/Hurtboxes: boxes and set_attack_window x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
-  "- Animations: Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, upsert_mesh_keyframes) automatically create missing target animations by animationName.",
+  "- Mesh deformation: meshTracks and apply_motion_ops (upsert_mesh_key) use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
+  "- Hitboxes/Hurtboxes: boxes and apply_motion_ops (upsert_box) x, y are y-up offsets from the target boneId's world position (rotation not applied), with center-based w, h. startFrame..endFrame are inclusive on both ends.",
+  "- Animations: Omit upsert_character.animations when registering a new character rig unless providing requested motion data. apply_motion_ops automatically creates missing target animations by animationName.",
   "- Part images: Register part images via upload_part_asset (if inline SVG or data:image/... is passed to upsert_character parts[id].src, it is automatically stored as an asset with r2Key).",
   "- Image creation guidance: Before creating/generating part images or writing image-generation prompts, call get_image_creation_guide (or read motion-editor://guides/part-image-creation). Art style is unconstrained; parts require transparent backgrounds, neutral bind pose, and joint overlap margins.",
   "- Motion craft & feedback guidance: Before authoring a new animation or refining unnatural motion from user feedback, video, or contact sheet, call get_motion_craft_guide (or read motion-editor://guides/motion-craft) for easing, anticipation, overlap/lag, and feedback-to-keyframe recipes.",
-  "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When editing existing characters/animations, follow: get_character_rig / get_animation -> create_snapshot -> edit tools (upsert_bone_keyframes, upsert_mesh_keyframes, set_attack_window).",
+  "- Workflow: Before converting external motion data or calling upsert_character, call get_schema_guide to inspect the exact schema and sample JSON. When authoring or editing animations, follow the self-check loop: get_character_rig / get_animation -> create_snapshot -> apply_motion_ops -> analyze_motion / inspect_motion_frame -> get_motion_diff.",
 ].join("\n");
 
 const EASE_SCHEMA = {
@@ -325,7 +330,7 @@ const MCP_TOOLS = [
   {
     name: "get_schema_guide",
     description:
-      "Return the canonical coordinate/rig/animation conventions, external-format conversion checklist, and minimal runnable JSON examples for upsert_character, upsert_bone_keyframes, upsert_mesh_keyframes, and set_attack_window. Call this before registering or converting motion data.",
+      "Return the canonical coordinate/rig/animation conventions, external-format conversion checklist, and minimal runnable JSON examples for upsert_character and apply_motion_ops. Call this before registering or converting motion data.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -387,7 +392,7 @@ const MCP_TOOLS = [
   {
     name: "upsert_character",
     description:
-      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. Omit animations when registering a new character rig; set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create missing target animations by animationName. When updating an existing character, omitting animations preserves existing animations stored on the server. Inline data:image/... or raw <svg> in parts[id].src is automatically saved as an asset (or use upload_part_asset).",
+      "Register a new character with its rig (bones, slots, parts, optional animations) from game data, or update an existing character's rig. Uses y-up, deg CCW, parent-local bindPose, +Y bone axis at rot=0, absolute parent-local keyframes (NOT deltas), and normalized 0..1 top-left part pivots. Omit animations when registering a new character rig; apply_motion_ops automatically creates missing target animations by animationName. When updating an existing character, omitting animations preserves existing animations stored on the server. Inline data:image/... or raw <svg> in parts[id].src is automatically saved as an asset (or use upload_part_asset).",
     inputSchema: {
       type: "object",
       properties: {
@@ -561,7 +566,7 @@ const MCP_TOOLS = [
         animations: {
           type: "object",
           description:
-            "Optional object map of animationName -> AnimationSpec. Omit when registering a new character rig unless providing requested animations; set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes automatically create missing target animations by animationName. Validated strictly; if omitted on update, existing animations are preserved.",
+            "Optional object map of animationName -> AnimationSpec. Omit when registering a new character rig unless providing requested animations; apply_motion_ops automatically creates missing target animations by animationName. Validated strictly; if omitted on update, existing animations are preserved.",
           additionalProperties: ANIMATION_SPEC_SCHEMA,
         },
       },
@@ -613,186 +618,180 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "upsert_bone_keyframes",
+    name: "apply_motion_ops",
     description:
-      "Add or update bone keyframes with _aiEdited=true. x, y, rot, sx, sy are parent-local ABSOLUTE values (y-up, deg CCW), NOT deltas from bindPose; only omitted fields fall back to an existing keyframe at the same frame or the bone's bindPose. Non-existent boneIds are skipped with warnings.",
+      "Atomically apply an array of motion ops (upsert_bone_key, delete_bone_key, upsert_mesh_key, delete_mesh_key, upsert_slot_order_key, delete_slot_order_key, set_meta, set_phases, upsert_box, delete_box, set_events, upsert_event, delete_event) to an animation (created if absent). Tags _aiEdited=true on upserted keys, supports dryRun (validate + preview diff/analysis without saving), and rolls back all ops on any validation error. Note: upsert_bone_key uses parent-local ABSOLUTE values (omitted fields fall back to existing key or bindPose).",
     inputSchema: {
       type: "object",
       properties: {
         characterId: { type: "string", description: "Target character ID" },
         animationName: { type: "string", description: "Target animation name (created if absent)" },
-        keyframes: {
+        ops: {
           type: "array",
-          description: "Array of parent-local absolute bone keyframes",
+          description: "Ordered list of atomic motion operations",
           items: {
             type: "object",
             properties: {
-              boneId: { type: "string", description: "Target bone ID" },
-              frame: { type: "number", description: "Keyframe frame index" },
-              x: {
-                type: "number",
-                description:
-                  "Parent-local absolute X in px (+x forward, NOT a delta from bindPose). Defaults to existing key or bindPose.x.",
+              op: {
+                type: "string",
+                enum: [
+                  "upsert_bone_key",
+                  "delete_bone_key",
+                  "upsert_mesh_key",
+                  "delete_mesh_key",
+                  "upsert_slot_order_key",
+                  "delete_slot_order_key",
+                  "set_meta",
+                  "set_phases",
+                  "upsert_box",
+                  "delete_box",
+                  "set_events",
+                  "upsert_event",
+                  "delete_event",
+                ],
+                description: "Operation type",
               },
-              y: {
-                type: "number",
-                description:
-                  "Parent-local absolute Y in px (+y up, NOT a delta from bindPose). Defaults to existing key or bindPose.y.",
-              },
-              rot: {
-                type: "number",
-                description:
-                  "Parent-local absolute angle in degrees CCW (NOT a delta from bindPose). Defaults to existing key or bindPose.rot.",
-              },
-              sx: {
-                type: "number",
-                description:
-                  "Parent-local absolute X scale (NOT a delta from bindPose). Defaults to existing key or bindPose.sx.",
-              },
-              sy: {
-                type: "number",
-                description:
-                  "Parent-local absolute Y scale (NOT a delta from bindPose). Defaults to existing key or bindPose.sy.",
-              },
-              ease: EASE_SCHEMA,
-            },
-            required: ["boneId", "frame"],
-            additionalProperties: false,
-          },
-        },
-      },
-      required: ["characterId", "animationName", "keyframes"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "upsert_mesh_keyframes",
-    description:
-      "Add or update grid mesh vertex offsets (c, r, dx, dy) for slots with _aiEdited=true in part image-local space (+x right, +y down, pixels). Non-existent slotIds are skipped with warnings.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        characterId: { type: "string", description: "Target character ID" },
-        animationName: { type: "string", description: "Target animation name (created if absent)" },
-        keyframes: {
-          type: "array",
-          description: "Array of slot mesh keyframes",
-          items: {
-            type: "object",
-            properties: {
-              slotId: { type: "string", description: "Target slot ID" },
-              frame: { type: "number", description: "Keyframe frame index" },
+              boneId: { type: "string", description: "Bone ID (bone key / box ops)" },
+              slotId: { type: "string", description: "Slot ID (mesh / slotOrder key ops)" },
+              frame: { type: "number", description: "Integer frame >= 0" },
+              x: { type: "number", description: "Parent-local absolute X or box X offset" },
+              y: { type: "number", description: "Parent-local absolute Y or box Y offset" },
+              rot: { type: "number", description: "Parent-local absolute angle in deg CCW" },
+              sx: { type: "number", description: "Parent-local absolute X scale" },
+              sy: { type: "number", description: "Parent-local absolute Y scale" },
               ease: EASE_SCHEMA,
               offsets: {
                 type: "array",
-                description: "Vertex offsets in part image-local space (+x right, +y down, px)",
+                description: "Mesh vertex offsets (upsert_mesh_key)",
                 items: {
                   type: "object",
                   properties: {
-                    c: { type: "number", description: "Grid column index (0..meshCols-1)" },
-                    r: { type: "number", description: "Grid row index (0..meshRows-1)" },
-                    dx: {
-                      type: "number",
-                      description: "Image-local X displacement in pixels (+x right)",
-                    },
-                    dy: {
-                      type: "number",
-                      description: "Image-local Y displacement in pixels (+y down)",
-                    },
+                    c: { type: "number" },
+                    r: { type: "number" },
+                    dx: { type: "number" },
+                    dy: { type: "number" },
                   },
                   required: ["c", "r", "dx", "dy"],
                   additionalProperties: false,
                 },
               },
+              zOrder: { type: "number", description: "Slot zOrder (upsert_slot_order_key)" },
+              durationFrames: { type: "number", description: "Total frames >= 1 (set_meta)" },
+              loop: { type: "boolean", description: "Loop flag (set_meta)" },
+              phases: {
+                type: "array",
+                description: "Phase ranges (set_phases)",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    label: { type: "string" },
+                    startFrame: { type: "number" },
+                    endFrame: { type: "number" },
+                    color: { type: "string" },
+                  },
+                  required: ["name", "startFrame", "endFrame"],
+                  additionalProperties: false,
+                },
+              },
+              id: { type: "string", description: "Collision box ID (upsert_box / delete_box)" },
+              type: {
+                type: "string",
+                enum: ["hitbox", "hurtbox"],
+                description: "Box type (upsert_box)",
+              },
+              payload: { type: "object", description: "Optional box payload (upsert_box)" },
+              startFrame: { type: "number", description: "Inclusive box start frame (upsert_box)" },
+              endFrame: { type: "number", description: "Inclusive box end frame (upsert_box)" },
+              w: { type: "number", description: "Box width in px (upsert_box)" },
+              h: { type: "number", description: "Box height in px (upsert_box)" },
+              keys: {
+                type: "array",
+                description: "Explicit box keyframes (upsert_box alternative to startFrame/endFrame)",
+                items: {
+                  type: "object",
+                  properties: {
+                    frame: { type: "number" },
+                    active: { type: "boolean" },
+                    x: { type: "number" },
+                    y: { type: "number" },
+                    w: { type: "number" },
+                    h: { type: "number" },
+                  },
+                  required: ["frame", "active", "x", "y", "w", "h"],
+                  additionalProperties: false,
+                },
+              },
+              events: {
+                type: "array",
+                description: "Full events list (set_events)",
+                items: {
+                  type: "object",
+                  properties: {
+                    frame: { type: "number" },
+                    name: { type: "string" },
+                    params: { type: "object" },
+                  },
+                  required: ["frame", "name"],
+                  additionalProperties: false,
+                },
+              },
+              name: { type: "string", description: "Event name (upsert_event / delete_event)" },
+              params: { type: "object", description: "Event params (upsert_event)" },
             },
-            required: ["slotId", "frame", "offsets"],
+            required: ["op"],
             additionalProperties: false,
           },
         },
+        dryRun: {
+          type: "boolean",
+          description: "If true, validate and preview diff/analysis without saving (default false)",
+        },
+        includeAnalysis: {
+          type: "boolean",
+          description: "Include animation analysis summary in response (default true)",
+        },
       },
-      required: ["characterId", "animationName", "keyframes"],
+      required: ["characterId", "animationName", "ops"],
       additionalProperties: false,
     },
   },
   {
-    name: "set_attack_window",
+    name: "inspect_motion_frame",
     description:
-      "Configure attack phases (anticipation/active/recovery), active hitbox range with payload metadata, and motion events in one call. Hitbox x, y are y-up offsets from boneId world position (unrotated, center-based w, h), and startFrame..endFrame are inclusive on both ends.",
+      "Evaluate world and local bone transforms, bone tips, active hitboxes/hurtboxes, events, and optional slot z-orders at a specific frame.",
     inputSchema: {
       type: "object",
       properties: {
         characterId: { type: "string", description: "Target character ID" },
-        animationName: { type: "string", description: "Target animation name (created if absent)" },
-        durationFrames: { type: "number", description: "Optional total animation duration in frames" },
-        loop: { type: "boolean", description: "Optional loop flag" },
-        phases: {
+        animationName: { type: "string", description: "Target animation name" },
+        frame: { type: "number", description: "Frame index to inspect" },
+        boneIds: {
           type: "array",
-          description: "Attack phase ranges (startFrame and endFrame are inclusive)",
-          items: {
-            type: "object",
-            properties: {
-              name: { type: "string", description: "Phase name (e.g. anticipation, active, recovery)" },
-              label: { type: "string", description: "Optional UI display label" },
-              startFrame: { type: "number", description: "Inclusive start frame" },
-              endFrame: { type: "number", description: "Inclusive end frame" },
-              color: { type: "string", description: "Optional hex/CSS color" },
-            },
-            required: ["name", "startFrame", "endFrame"],
-            additionalProperties: false,
-          },
+          items: { type: "string" },
+          description: "Optional list of bone IDs to filter output",
         },
-        hitbox: {
-          type: "object",
-          description:
-            "Active hitbox window. x, y are y-up offsets from boneId world position (rotation not applied); w, h are center-based dimensions; startFrame..endFrame are inclusive.",
-          properties: {
-            id: { type: "string", description: "Hitbox track ID (default hitbox_main)" },
-            boneId: {
-              type: "string",
-              description: "Anchor bone ID whose world position provides the offset origin",
-            },
-            startFrame: {
-              type: "number",
-              description: "First active frame (inclusive)",
-            },
-            endFrame: {
-              type: "number",
-              description: "Last active frame (inclusive; deactivated at endFrame + 1)",
-            },
-            x: {
-              type: "number",
-              description:
-                "y-up X offset in px from target boneId world position (rotation not applied, center-based)",
-            },
-            y: {
-              type: "number",
-              description:
-                "y-up Y offset in px from target boneId world position (rotation not applied, center-based)",
-            },
-            w: { type: "number", description: "Hitbox width in px (centered at offset)" },
-            h: { type: "number", description: "Hitbox height in px (centered at offset)" },
-            payload: { type: "object", description: "Optional gameplay hit payload (damage, knockback, etc.)" },
-          },
-          required: ["boneId", "startFrame", "endFrame", "x", "y", "w", "h"],
-          additionalProperties: false,
-        },
-        events: {
-          type: "array",
-          description: "Frame-triggered motion events",
-          items: {
-            type: "object",
-            properties: {
-              frame: { type: "number", description: "Trigger frame" },
-              name: { type: "string", description: "Event name" },
-              params: { type: "object", description: "Optional event parameters" },
-            },
-            required: ["frame", "name"],
-            additionalProperties: false,
-          },
-        },
-        replaceEvents: {
+        includeSlots: {
           type: "boolean",
-          description: "If true, replace all existing events instead of merging by (frame, name)",
+          description: "Include evaluated slot zOrder list (default false)",
+        },
+      },
+      required: ["characterId", "animationName", "frame"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "analyze_motion",
+    description:
+      "Analyze an animation for integrity errors, position/rotation/scale spikes, loop continuity, attack phase/hitbox sync, and moving bone ranges.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        characterId: { type: "string", description: "Target character ID" },
+        animationName: { type: "string", description: "Target animation name" },
+        maxIssues: {
+          type: "number",
+          description: "Optional max issues to include (default 20)",
         },
       },
       required: ["characterId", "animationName"],
@@ -990,22 +989,24 @@ function handleGetSchemaGuide(): McpToolResult {
     boneAxis: "At rot=0, bone length extends along +Y (upward), 90 deg rotated from +X tools like Spine.",
     bindPoseSpace: "Parent-bone local (NOT world coordinates).",
     keyframeSemantics:
-      "boneTracks and upsert_bone_keyframes (x, y, rot, sx, sy) are parent-local ABSOLUTE values, NOT deltas from bindPose. Omitted fields fall back to existing keyframe or bindPose.",
+      "boneTracks and apply_motion_ops (upsert_bone_key: x, y, rot, sx, sy) are parent-local ABSOLUTE values, NOT deltas from bindPose. Omitted fields fall back to existing keyframe or bindPose.",
     pivotConvention:
       "pivotX and pivotY are normalized 0.0-1.0 (NOT pixels) with top-left image origin (pivotX: 0=left..1=right, pivotY: 0=top..1=bottom).",
     meshSpace:
-      "meshTracks and upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
+      "meshTracks and apply_motion_ops (upsert_mesh_key) use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, pixels).",
     boxOffsetConvention:
-      "boxes and set_attack_window (x, y, w, h) are y-up offsets from target boneId world position (rotation not applied), center-based w/h. startFrame..endFrame are inclusive.",
+      "boxes and apply_motion_ops (upsert_box: x, y, w, h) are y-up offsets from target boneId world position (rotation not applied), center-based w/h. startFrame..endFrame are inclusive.",
     animationCreation:
-      "Omit upsert_character.animations when registering a new character rig unless providing requested motion data. Animation editing tools (set_attack_window, upsert_bone_keyframes, and upsert_mesh_keyframes) automatically create missing target animations by animationName.",
+      "Omit upsert_character.animations when registering a new character rig unless providing requested motion data. apply_motion_ops automatically creates missing target animations by animationName.",
     partAssets:
       "Call get_image_creation_guide before generating or preparing part images (art style is unconstrained; parts require transparent backgrounds, neutral bind pose, and joint overlap). Use upload_part_asset to attach part images (SVG or base64 PNG/WebP/JPEG/GIF). Inline data:image/... URIs or raw <svg> passed in upsert_character parts[id].src are automatically stored as assets with r2Key.",
     editingWorkflow: [
       "get_schema_guide (before converting/registering)",
       "get_character_rig / get_animation (when inspecting existing data)",
       "create_snapshot (before modifying existing animations)",
-      "upsert_character / upload_part_asset / upsert_bone_keyframes / upsert_mesh_keyframes / set_attack_window",
+      "upsert_character / upload_part_asset / apply_motion_ops",
+      "analyze_motion / inspect_motion_frame (self-check pose, spikes, loop, attack sync)",
+      "get_motion_diff (review final changes)",
     ],
   };
 
@@ -1056,48 +1057,43 @@ function handleGetSchemaGuide(): McpToolResult {
         },
       },
     },
-    upsert_bone_keyframes: {
+    apply_motion_ops: {
       characterId: "slime_knight",
       animationName: "tail_slam",
-      keyframes: [
-        { boneId: "tail", frame: 5, rot: -45, ease: "cubic-in" },
-        { boneId: "tail", frame: 10, x: -12, y: 18, rot: 75, sx: 1.1, sy: 1, ease: "cubic-out" },
-      ],
-    },
-    upsert_mesh_keyframes: {
-      characterId: "slime_knight",
-      animationName: "tail_slam",
-      keyframes: [
+      ops: [
+        { op: "set_meta", durationFrames: 30, loop: false },
         {
+          op: "set_phases",
+          phases: [
+            { name: "anticipation", startFrame: 0, endFrame: 9 },
+            { name: "active", startFrame: 10, endFrame: 16 },
+            { name: "recovery", startFrame: 17, endFrame: 29 },
+          ],
+        },
+        { op: "upsert_bone_key", boneId: "tail", frame: 5, rot: -45, ease: "cubic-in" },
+        { op: "upsert_bone_key", boneId: "tail", frame: 10, x: -12, y: 18, rot: 75, sx: 1.1, sy: 1, ease: "cubic-out" },
+        {
+          op: "upsert_mesh_key",
           slotId: "slot_tail",
           frame: 10,
           ease: "cubic-out",
           offsets: [{ c: 3, r: 0, dx: 10, dy: -6 }],
         },
+        {
+          op: "upsert_box",
+          id: "hitbox_tail",
+          type: "hitbox",
+          boneId: "tail",
+          startFrame: 10,
+          endFrame: 16,
+          x: 24,
+          y: 12,
+          w: 50,
+          h: 40,
+          payload: { damage: 18 },
+        },
+        { op: "upsert_event", frame: 10, name: "play_se", params: { cue: "tail_hit" } },
       ],
-    },
-    set_attack_window: {
-      characterId: "slime_knight",
-      animationName: "tail_slam",
-      durationFrames: 30,
-      loop: false,
-      phases: [
-        { name: "anticipation", startFrame: 0, endFrame: 9 },
-        { name: "active", startFrame: 10, endFrame: 16 },
-        { name: "recovery", startFrame: 17, endFrame: 29 },
-      ],
-      hitbox: {
-        id: "hitbox_tail",
-        boneId: "tail",
-        startFrame: 10,
-        endFrame: 16,
-        x: 24,
-        y: 12,
-        w: 50,
-        h: 40,
-        payload: { damage: 18 },
-      },
-      events: [{ frame: 10, name: "play_se", params: { cue: "tail_hit" } }],
     },
   };
 
@@ -1125,17 +1121,9 @@ function handleGetSchemaGuide(): McpToolResult {
     "```json",
     JSON.stringify(examples.upsert_character, null, 2),
     "```",
-    "### upsert_bone_keyframes",
+    "### apply_motion_ops",
     "```json",
-    JSON.stringify(examples.upsert_bone_keyframes, null, 2),
-    "```",
-    "### upsert_mesh_keyframes",
-    "```json",
-    JSON.stringify(examples.upsert_mesh_keyframes, null, 2),
-    "```",
-    "### set_attack_window",
-    "```json",
-    JSON.stringify(examples.set_attack_window, null, 2),
+    JSON.stringify(examples.apply_motion_ops, null, 2),
     "```",
   ].join("\n");
 
@@ -2133,218 +2121,184 @@ async function handleCreateSnapshot(
   }
 }
 
-interface UpsertBoneKeyframeInput {
-  boneId: string;
-  frame: number;
-  x?: number;
-  y?: number;
-  rot?: number;
-  sx?: number;
-  sy?: number;
-  ease?: EaseType;
-}
-
-async function handleUpsertBoneKeyframes(
+async function handleApplyMotionOps(
   env: Env,
   args: Record<string, unknown>,
 ): Promise<McpToolResult> {
-  const characterId = String(args.characterId ?? "");
-  const animationName = String(args.animationName ?? "");
-  const keyframes = Array.isArray(args.keyframes)
-    ? (args.keyframes as UpsertBoneKeyframeInput[])
-    : [];
-
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const animationName =
+    typeof args.animationName === "string" ? args.animationName.trim() : "";
   if (!characterId || !animationName) {
     return toolError("characterId and animationName are required.");
   }
+
+  if (!Array.isArray(args.ops) || args.ops.length === 0) {
+    return toolError("ops must be a non-empty array.");
+  }
+
+  if (args.dryRun !== undefined && typeof args.dryRun !== "boolean") {
+    return toolError("dryRun must be a boolean.");
+  }
+  if (
+    args.includeAnalysis !== undefined &&
+    typeof args.includeAnalysis !== "boolean"
+  ) {
+    return toolError("includeAnalysis must be a boolean.");
+  }
+
+  const dryRun = args.dryRun === true;
+  const includeAnalysis = args.includeAnalysis !== false;
 
   const char = await getCharacter(env, characterId);
   if (!char) {
     return toolError(`Character not found: ${characterId}`);
   }
 
-  const anim: AnimationSpec =
+  const anim =
     (await getAnimation(env, characterId, animationName)) ??
     createEmptyAnimation();
 
-  const boneMap = new Map(char.bones.map((b) => [b.id, b]));
-  const boneTracks: Record<string, BoneKeyframe[]> = {
-    ...(anim.boneTracks ?? {}),
-  };
-  const warnings: string[] = [];
-  let updatedCount = 0;
-  let skippedCount = 0;
-
-  for (const input of keyframes) {
-    const bone = boneMap.get(input.boneId);
-    if (!bone) {
-      warnings.push(
-        `Bone "${input.boneId}" does not exist on character "${characterId}"; skipped frame ${input.frame}.`,
-      );
-      skippedCount++;
-      continue;
-    }
-
-    const track = [...(boneTracks[input.boneId] ?? [])];
-    const existingIdx = track.findIndex((k) => k.frame === input.frame);
-    const base =
-      existingIdx >= 0
-        ? track[existingIdx]
-        : (bone.bindPose ?? DEFAULT_TRANSFORM);
-
-    const nextKey: BoneKeyframe = {
-      frame: input.frame,
-      x: input.x ?? base.x,
-      y: input.y ?? base.y,
-      rot: input.rot ?? base.rot,
-      sx: input.sx ?? base.sx,
-      sy: input.sy ?? base.sy,
-      ...(input.ease !== undefined
-        ? { ease: input.ease }
-        : existingIdx >= 0 && track[existingIdx].ease !== undefined
-          ? { ease: track[existingIdx].ease }
-          : {}),
-      _aiEdited: true,
-    };
-
-    if (existingIdx >= 0) {
-      track[existingIdx] = nextKey;
-    } else {
-      track.push(nextKey);
-    }
-    track.sort((a, b) => a.frame - b.frame);
-    boneTracks[input.boneId] = track;
-    updatedCount++;
-  }
-
-  const nextAnim: AnimationSpec = { ...anim, boneTracks };
-  await putAnimation(env, characterId, animationName, nextAnim);
-  await notifySyncHub(env, {
-    type: "animation.updated",
-    characterId,
-    animationName,
-    updatedAt: new Date().toISOString(),
-    source: "ai",
-  });
-
-  const warningText =
-    warnings.length > 0
-      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
-      : "";
-  return toolSuccess(
-    `Upserted ${updatedCount} bone keyframe(s) in ${characterId}/${animationName} (_aiEdited=true, skipped=${skippedCount}).${warningText}`,
-    {
-      characterId,
-      animationName,
-      updatedCount,
-      skippedCount,
-      warnings,
-      boneTracks: nextAnim.boneTracks,
-    },
-  );
-}
-
-interface UpsertMeshKeyframeInput {
-  slotId: string;
-  frame: number;
-  ease?: EaseType;
-  offsets: MeshVertexOffset[];
-}
-
-async function handleUpsertMeshKeyframes(
-  env: Env,
-  args: Record<string, unknown>,
-): Promise<McpToolResult> {
-  const characterId = String(args.characterId ?? "");
-  const animationName = String(args.animationName ?? "");
-  const keyframes = Array.isArray(args.keyframes)
-    ? (args.keyframes as UpsertMeshKeyframeInput[])
-    : [];
-
-  if (!characterId || !animationName) {
-    return toolError("characterId and animationName are required.");
-  }
-
-  const char = await getCharacter(env, characterId);
-  if (!char) {
-    return toolError(`Character not found: ${characterId}`);
-  }
-
-  const anim: AnimationSpec =
-    (await getAnimation(env, characterId, animationName)) ??
-    createEmptyAnimation();
-
-  const slotIds = new Set(char.slots.map((s) => s.id));
-  const meshTracks = { ...(anim.meshTracks ?? {}) };
-  const warnings: string[] = [];
-  let updatedCount = 0;
-  let skippedCount = 0;
-
-  for (const input of keyframes) {
-    if (!slotIds.has(input.slotId)) {
-      warnings.push(
-        `Slot "${input.slotId}" does not exist on character "${characterId}"; skipped frame ${input.frame}.`,
-      );
-      skippedCount++;
-      continue;
-    }
-
-    meshTracks[input.slotId] = upsertMeshKeyframeOffsets(
-      meshTracks[input.slotId] ?? [],
-      input.frame,
-      input.offsets ?? [],
-      { ease: input.ease, aiEdited: true },
+  const result = applyMotionOps(char, anim, args.ops as MotionOp[]);
+  if (!result.ok) {
+    return toolError(
+      `apply_motion_ops validation failed (rolled back all ${args.ops.length} op(s)):\n${result.errors.map((e) => `- ${e}`).join("\n")}`,
     );
-    updatedCount++;
   }
 
-  const nextAnim: AnimationSpec = { ...anim, meshTracks };
-  await putAnimation(env, characterId, animationName, nextAnim);
-  await notifySyncHub(env, {
-    type: "animation.updated",
-    characterId,
-    animationName,
-    updatedAt: new Date().toISOString(),
-    source: "ai",
-  });
+  if (!dryRun) {
+    await putAnimation(env, characterId, animationName, result.animation);
+    await notifySyncHub(env, {
+      type: "animation.updated",
+      characterId,
+      animationName,
+      updatedAt: new Date().toISOString(),
+      source: "ai",
+    });
+  }
 
-  const warningText =
-    warnings.length > 0
-      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
-      : "";
+  const opCountsSummary = Object.entries(result.opCounts)
+    .map(([k, v]) => `${k}:${v}`)
+    .join(", ");
+  const lines: string[] = [
+    `${dryRun ? "[DRY-RUN] " : ""}Applied ${result.appliedCount} op(s) to ${characterId}/${animationName} (${opCountsSummary}).`,
+  ];
+
+  if (result.diff.hasChanges) {
+    lines.push(
+      "",
+      formatAnimationDiffSummary(result.diff, { characterId, animationName }),
+    );
+  }
+
+  if (includeAnalysis) {
+    const { error, warning, info } = result.analysis.issueCounts;
+    lines.push(
+      "",
+      `Analysis: ${error} error(s), ${warning} warning(s), ${info} info.`,
+    );
+    const topIssues = result.analysis.issues
+      .filter((issue) => issue.severity === "error" || issue.severity === "warning")
+      .slice(0, 5);
+    for (const issue of topIssues) {
+      lines.push(`- [${issue.severity}:${issue.category}] ${issue.message}`);
+    }
+  }
+
   return toolSuccess(
-    `Upserted ${updatedCount} mesh keyframe(s) in ${characterId}/${animationName} (_aiEdited=true, skipped=${skippedCount}).${warningText}`,
+    lines.join("\n"),
     {
       characterId,
       animationName,
-      updatedCount,
-      skippedCount,
-      warnings,
-      meshTracks: nextAnim.meshTracks,
+      dryRun,
+      appliedCount: result.appliedCount,
+      opCounts: result.opCounts,
+      diff: result.diff,
+      ...(includeAnalysis ? { analysis: result.analysis } : {}),
     },
+    { omitJsonContent: true },
   );
 }
 
-interface HitboxInput {
-  id?: string;
-  boneId: string;
-  startFrame: number;
-  endFrame: number;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  payload?: Record<string, unknown>;
-}
-
-async function handleSetAttackWindow(
+async function handleInspectMotionFrame(
   env: Env,
   args: Record<string, unknown>,
 ): Promise<McpToolResult> {
-  const characterId = String(args.characterId ?? "");
-  const animationName = String(args.animationName ?? "");
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const animationName =
+    typeof args.animationName === "string" ? args.animationName.trim() : "";
   if (!characterId || !animationName) {
     return toolError("characterId and animationName are required.");
+  }
+
+  if (typeof args.frame !== "number" || !Number.isFinite(args.frame)) {
+    return toolError("frame must be a finite number.");
+  }
+
+  let boneIds: string[] | undefined;
+  if (args.boneIds !== undefined) {
+    if (
+      !Array.isArray(args.boneIds) ||
+      !args.boneIds.every((id) => typeof id === "string")
+    ) {
+      return toolError("boneIds must be an array of strings.");
+    }
+    boneIds = args.boneIds;
+  }
+
+  if (
+    args.includeSlots !== undefined &&
+    typeof args.includeSlots !== "boolean"
+  ) {
+    return toolError("includeSlots must be a boolean.");
+  }
+  const includeSlots = args.includeSlots === true;
+
+  const char = await getCharacter(env, characterId);
+  if (!char) {
+    return toolError(`Character not found: ${characterId}`);
+  }
+
+  const anim = await getAnimation(env, characterId, animationName);
+  if (!anim) {
+    return toolError(`Animation not found: ${characterId}/${animationName}`);
+  }
+
+  const inspection = inspectPoseAtFrame(char, anim, args.frame, {
+    ...(boneIds !== undefined ? { boneIds } : {}),
+    includeSlots,
+  });
+
+  return toolSuccess(
+    formatPoseInspectionText(inspection),
+    { characterId, animationName, inspection },
+    { omitJsonContent: true },
+  );
+}
+
+async function handleAnalyzeMotion(
+  env: Env,
+  args: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const characterId =
+    typeof args.characterId === "string" ? args.characterId.trim() : "";
+  const animationName =
+    typeof args.animationName === "string" ? args.animationName.trim() : "";
+  if (!characterId || !animationName) {
+    return toolError("characterId and animationName are required.");
+  }
+
+  let maxIssues: number | undefined;
+  if (args.maxIssues !== undefined) {
+    if (
+      typeof args.maxIssues !== "number" ||
+      !Number.isFinite(args.maxIssues) ||
+      args.maxIssues < 0
+    ) {
+      return toolError("maxIssues must be a finite number >= 0.");
+    }
+    maxIssues = Math.floor(args.maxIssues);
   }
 
   const char = await getCharacter(env, characterId);
@@ -2352,134 +2306,19 @@ async function handleSetAttackWindow(
     return toolError(`Character not found: ${characterId}`);
   }
 
-  const anim: AnimationSpec =
-    (await getAnimation(env, characterId, animationName)) ??
-    createEmptyAnimation();
-
-  const boneIds = new Set(char.bones.map((b) => b.id));
-  const warnings: string[] = [];
-
-  const durationFrames =
-    typeof args.durationFrames === "number"
-      ? args.durationFrames
-      : anim.durationFrames;
-  const loop = typeof args.loop === "boolean" ? args.loop : anim.loop;
-  const phases: PhaseRange[] = Array.isArray(args.phases)
-    ? (args.phases as PhaseRange[]).map((p) => ({ ...p }))
-    : [...(anim.phases ?? [])];
-
-  let boxes: CollisionBoxTrack[] = (anim.boxes ?? []).map((b) => ({
-    ...b,
-    keys: (b.keys ?? []).map((k) => ({ ...k })),
-  }));
-
-  if (args.hitbox && typeof args.hitbox === "object") {
-    const hb = args.hitbox as HitboxInput;
-    if (!boneIds.has(hb.boneId)) {
-      warnings.push(
-        `Hitbox bone "${hb.boneId}" does not exist on character "${characterId}"; skipped hitbox update.`,
-      );
-    } else {
-      const boxId = hb.id || "hitbox_main";
-      const keys: BoxKeyframe[] = [];
-      if (hb.startFrame > 0) {
-        keys.push({
-          frame: 0,
-          active: false,
-          x: hb.x,
-          y: hb.y,
-          w: hb.w,
-          h: hb.h,
-        });
-      }
-      keys.push({
-        frame: hb.startFrame,
-        active: true,
-        x: hb.x,
-        y: hb.y,
-        w: hb.w,
-        h: hb.h,
-      });
-      keys.push({
-        frame: hb.endFrame + 1,
-        active: false,
-        x: hb.x,
-        y: hb.y,
-        w: hb.w,
-        h: hb.h,
-      });
-
-      const nextBox: CollisionBoxTrack = {
-        id: boxId,
-        type: "hitbox",
-        boneId: hb.boneId,
-        ...(hb.payload ? { payload: hb.payload } : {}),
-        keys,
-      };
-
-      const idx = boxes.findIndex((b) => b.id === boxId);
-      if (idx >= 0) {
-        boxes[idx] = nextBox;
-      } else {
-        boxes.push(nextBox);
-      }
-    }
+  const anim = await getAnimation(env, characterId, animationName);
+  if (!anim) {
+    return toolError(`Animation not found: ${characterId}/${animationName}`);
   }
 
-  let events: MotionEvent[] = (anim.events ?? []).map((e) => ({ ...e }));
-  if (Array.isArray(args.events)) {
-    const incoming = (args.events as MotionEvent[]).map((e) => ({ ...e }));
-    if (args.replaceEvents === true) {
-      events = incoming;
-    } else {
-      for (const ev of incoming) {
-        const idx = events.findIndex(
-          (existing) =>
-            existing.frame === ev.frame && existing.name === ev.name,
-        );
-        if (idx >= 0) {
-          events[idx] = ev;
-        } else {
-          events.push(ev);
-        }
-      }
-    }
-    events.sort((a, b) => a.frame - b.frame);
-  }
-
-  const nextAnim: AnimationSpec = {
-    ...anim,
-    durationFrames,
-    loop,
-    phases,
-    boxes,
-    events,
-  };
-  await putAnimation(env, characterId, animationName, nextAnim);
-  await notifySyncHub(env, {
-    type: "animation.updated",
-    characterId,
-    animationName,
-    updatedAt: new Date().toISOString(),
-    source: "ai",
+  const analysis = analyzeAnimation(char, anim, {
+    ...(maxIssues !== undefined ? { maxIssues } : {}),
   });
 
-  const warningText =
-    warnings.length > 0
-      ? ` Warnings (${warnings.length}): ${warnings.join(" ")}`
-      : "";
   return toolSuccess(
-    `Updated attack window on ${characterId}/${animationName}: ${phases.length} phase(s), ${boxes.length} box(es), ${events.length} event(s).${warningText}`,
-    {
-      characterId,
-      animationName,
-      durationFrames: nextAnim.durationFrames,
-      loop: nextAnim.loop,
-      phases: nextAnim.phases,
-      boxes: nextAnim.boxes,
-      events: nextAnim.events,
-      warnings,
-    },
+    formatAnimationAnalysisText(analysis),
+    { characterId, animationName, analysis },
+    { omitJsonContent: true },
   );
 }
 
@@ -3001,12 +2840,12 @@ async function dispatchToolCall(
       return handleGetAnimation(env, args);
     case "create_snapshot":
       return handleCreateSnapshot(env, args);
-    case "upsert_bone_keyframes":
-      return handleUpsertBoneKeyframes(env, args);
-    case "upsert_mesh_keyframes":
-      return handleUpsertMeshKeyframes(env, args);
-    case "set_attack_window":
-      return handleSetAttackWindow(env, args);
+    case "apply_motion_ops":
+      return handleApplyMotionOps(env, args);
+    case "inspect_motion_frame":
+      return handleInspectMotionFrame(env, args);
+    case "analyze_motion":
+      return handleAnalyzeMotion(env, args);
     case "list_revisions":
       return handleListRevisions(env, args);
     case "get_motion_diff":

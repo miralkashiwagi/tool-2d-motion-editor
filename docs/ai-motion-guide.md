@@ -32,14 +32,14 @@
    - 全フレームにベタ打ちするより、イージング（`stepped`, `cubic-in`, `cubic-out`, `cubic-in-out`, `linear`）を適切に選んでメリハリをつける方が、後から人間がタイムラインで調整しやすい。
 4. **アクションの緩急（溜め・発生・硬直）:**
    - 横スクロールアクションでは、予備動作（`anticipation`）をやや長めにとり、発生（`active`）への移行で `stepped`（コマ落とし・即時切替）や `cubic-out`（鋭い加速）を使うとキレが出やすい。
-   - 植物のしなり、翼や尻尾のたわみ、スライムの膨張など「関節だけでは表現しきれない伸び・曲がり」には `upsert_mesh_keyframes`（`c`, `r`, `dx`, `dy`）を活用する。
+   - 植物のしなり、翼や尻尾のたわみ、スライムの膨張など「関節だけでは表現しきれない伸び・曲がり」には `apply_motion_ops` の `upsert_mesh_key`（`c`, `r`, `dx`, `dy`）を活用する。
 5. **判定とイベントの整合:**
-   - `set_attack_window` 等を使って `phases`（`anticipation` / `active` / `recovery` 等）、`hitbox` の有効フレーム、効果音（`play_se`）・エフェクト（`spawn_vfx`）・弾生成（`spawn_projectile`）・AI行動分岐（`ai_window`）の整合をとる。
+   - `apply_motion_ops`（`set_phases`, `upsert_box`, `upsert_event` 等）を使って `phases`（`anticipation` / `active` / `recovery` 等）、`hitbox` の有効フレーム、効果音（`play_se`）・エフェクト（`spawn_vfx`）・弾生成（`spawn_projectile`）・AI行動分岐（`ai_window`）の整合をとる。
 6. **完了報告:** 変更したフレーム範囲・ボーン／メッシュ／判定／イベントの概要を簡潔にまとめ、人間が微調整すべきポイントを提示する。
 
 ### 2.2 MCPツール利用時の注意点
-- `upsert_bone_keyframes` / `upsert_mesh_keyframes` で更新したキーには `_aiEdited: true` フラグが付与され、エディター上でAI編集箇所としてハイライト表示される。
-- 存在しないボーンIDを指定した場合、ツールはエラー停止せず警告を返して安全にスキップするため、レスポンスの警告を確認すること。
+- `apply_motion_ops`（`upsert_bone_key` / `upsert_mesh_key` / `upsert_slot_order_key`）で更新したキーには `_aiEdited: true` フラグが付与され、エディター上でAI編集箇所としてハイライト表示される。
+- `apply_motion_ops` は全操作を事前に厳密検証し、存在しないボーンID・スロットIDや範囲外フレームが含まれる場合はエラーを返して全変更をロールバックする（`dryRun: true` での事前確認も可能）。更新後は `analyze_motion` や `inspect_motion_frame` でスパイク・ループ連続性・判定位置を自己点検すること。
 
 ---
 

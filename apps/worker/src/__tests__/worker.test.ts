@@ -960,9 +960,9 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       "get_character_rig",
       "get_animation",
       "create_snapshot",
-      "upsert_bone_keyframes",
-      "upsert_mesh_keyframes",
-      "set_attack_window",
+      "apply_motion_ops",
+      "inspect_motion_frame",
+      "analyze_motion",
       "list_revisions",
       "get_motion_diff",
       "get_export_payload",
@@ -1044,49 +1044,36 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     });
     expect(typeof snapRes.structuredContent.revisionId).toBe("string");
 
-    const boneUpsert = await callTool("upsert_bone_keyframes", {
+    const idleOps = await callTool("apply_motion_ops", {
       characterId: "enemy_dragon",
       animationName: "idle",
-      keyframes: [
-        { boneId: "wing", frame: 10, rot: -55, ease: "cubic-out" },
-        { boneId: "nonexistent_arm", frame: 10, rot: 45 },
+      ops: [
+        { op: "upsert_bone_key", boneId: "wing", frame: 10, rot: -55, ease: "cubic-out" },
+        {
+          op: "upsert_mesh_key",
+          slotId: "slot_wing",
+          frame: 12,
+          ease: "cubic-in-out",
+          offsets: [{ c: 3, r: 1, dx: 18, dy: -12 }],
+        },
       ],
     });
-    expect(boneUpsert.structuredContent.updatedCount).toBe(1);
-    expect(boneUpsert.structuredContent.skippedCount).toBe(1);
-    expect((boneUpsert.structuredContent.warnings as string[])[0]).toContain(
-      "nonexistent_arm",
-    );
+    expect(idleOps.content).toHaveLength(1);
+    expect(idleOps.structuredContent.appliedCount).toBe(2);
+    const idleAfterOps = await callTool("get_animation", {
+      characterId: "enemy_dragon",
+      animationName: "idle",
+    });
     const wingKeys = (
-      boneUpsert.structuredContent.boneTracks as Record<
+      idleAfterOps.structuredContent.boneTracks as Record<
         string,
         Array<{ frame: number; rot: number; _aiEdited?: boolean }>
       >
     ).wing;
     expect(wingKeys[0].rot).toBe(-55);
     expect(wingKeys[0]._aiEdited).toBe(true);
-
-    const meshUpsert = await callTool("upsert_mesh_keyframes", {
-      characterId: "enemy_dragon",
-      animationName: "idle",
-      keyframes: [
-        {
-          slotId: "slot_wing",
-          frame: 12,
-          ease: "cubic-in-out",
-          offsets: [{ c: 3, r: 1, dx: 18, dy: -12 }],
-        },
-        {
-          slotId: "missing_slot",
-          frame: 12,
-          offsets: [{ c: 0, r: 0, dx: 5, dy: 5 }],
-        },
-      ],
-    });
-    expect(meshUpsert.structuredContent.updatedCount).toBe(1);
-    expect(meshUpsert.structuredContent.skippedCount).toBe(1);
     const wingMesh = (
-      meshUpsert.structuredContent.meshTracks as Record<
+      idleAfterOps.structuredContent.meshTracks as Record<
         string,
         Array<{
           frame: number;
@@ -1098,33 +1085,38 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(wingMesh[0]._aiEdited).toBe(true);
     expect(wingMesh[0].offsets[0]).toEqual({ c: 3, r: 1, dx: 18, dy: -12 });
 
-    const attackWin = await callTool("set_attack_window", {
+    const attackWin = await callTool("apply_motion_ops", {
       characterId: "enemy_dragon",
       animationName: "wing_gust",
-      durationFrames: 36,
-      loop: false,
-      phases: [
-        { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 11 },
-        { name: "active", label: "発生", startFrame: 12, endFrame: 20 },
-        { name: "recovery", label: "硬直", startFrame: 21, endFrame: 35 },
-      ],
-      hitbox: {
-        id: "hitbox_wing",
-        boneId: "wing",
-        startFrame: 12,
-        endFrame: 20,
-        x: 30,
-        y: 10,
-        w: 90,
-        h: 70,
-        payload: { damage: 25, knockbackX: 14, hitstopFrames: 4 },
-      },
-      events: [
-        { frame: 12, name: "play_se", params: { cue: "wing_flap" } },
-        { frame: 14, name: "spawn_vfx", params: { id: "wind_wave" } },
+      ops: [
+        { op: "set_meta", durationFrames: 36, loop: false },
+        {
+          op: "set_phases",
+          phases: [
+            { name: "anticipation", label: "溜め", startFrame: 0, endFrame: 11 },
+            { name: "active", label: "発生", startFrame: 12, endFrame: 20 },
+            { name: "recovery", label: "硬直", startFrame: 21, endFrame: 35 },
+          ],
+        },
+        {
+          op: "upsert_box",
+          id: "hitbox_wing",
+          type: "hitbox",
+          boneId: "wing",
+          startFrame: 12,
+          endFrame: 20,
+          x: 30,
+          y: 10,
+          w: 90,
+          h: 70,
+          payload: { damage: 25, knockbackX: 14, hitstopFrames: 4 },
+        },
+        { op: "upsert_event", frame: 12, name: "play_se", params: { cue: "wing_flap" } },
+        { op: "upsert_event", frame: 14, name: "spawn_vfx", params: { id: "wind_wave" } },
       ],
     });
-    expect((attackWin.structuredContent.phases as unknown[]).length).toBe(3);
+    expect(attackWin.content).toHaveLength(1);
+    expect(attackWin.structuredContent.appliedCount).toBe(5);
 
     const savedAttackRes = await callWorker(
       env,
@@ -1432,13 +1424,13 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       animationNames: [],
     });
 
-    // Add an animation via MCP upsert_bone_keyframes
+    // Add an animation via MCP apply_motion_ops
     const keyRes = await mcpCall("tools/call", {
-      name: "upsert_bone_keyframes",
+      name: "apply_motion_ops",
       arguments: {
         characterId: "hero_knight",
         animationName: "slash",
-        keyframes: [{ boneId: "sword_arm", frame: 8, rot: -75 }],
+        ops: [{ op: "upsert_bone_key", boneId: "sword_arm", frame: 8, rot: -75 }],
       },
     });
     expect(keyRes.result.isError).not.toBe(true);
@@ -1763,16 +1755,26 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(mcpGet.structuredContent.boxes).toEqual([]);
     expect(mcpGet.structuredContent.events).toEqual([]);
 
-    const mcpAttack = await callMcpTool("set_attack_window", {
+    const mcpAttack = await callMcpTool("apply_motion_ops", {
       characterId: "enemy_dragon",
       animationName: "partial_flap",
-      phases: [{ name: "active", startFrame: 6, endFrame: 12 }],
+      ops: [
+        {
+          op: "set_phases",
+          phases: [{ name: "active", startFrame: 6, endFrame: 12 }],
+        },
+      ],
     });
-    expect(mcpAttack.structuredContent.phases).toEqual([
+    expect(mcpAttack.structuredContent.appliedCount).toBe(1);
+    const mcpAfter = await callMcpTool("get_animation", {
+      characterId: "enemy_dragon",
+      animationName: "partial_flap",
+    });
+    expect(mcpAfter.structuredContent.phases).toEqual([
       { name: "active", startFrame: 6, endFrame: 12 },
     ]);
-    expect(mcpAttack.structuredContent.boxes).toEqual([]);
-    expect(mcpAttack.structuredContent.events).toEqual([]);
+    expect(mcpAfter.structuredContent.boxes).toEqual([]);
+    expect(mcpAfter.structuredContent.events).toEqual([]);
   });
 
   it("authenticates /api/ws with query token fallback and checks Upgrade header", async () => {
@@ -1910,11 +1912,11 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
         id: 10,
         method: "tools/call",
         params: {
-          name: "upsert_bone_keyframes",
+          name: "apply_motion_ops",
           arguments: {
             characterId: "enemy_dragon",
             animationName: "flap",
-            keyframes: [{ boneId: "wing", frame: 5, rot: 25 }],
+            ops: [{ op: "upsert_bone_key", boneId: "wing", frame: 5, rot: 25 }],
           },
         },
       }),
@@ -2638,24 +2640,23 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(guideRes.result.content).toHaveLength(1);
     expect(guideRes.result.content[0]?.text).toContain("y-up");
     expect(guideRes.result.content[0]?.text).toContain("upsert_character");
-    expect(guideRes.result.content[0]?.text).toContain("upsert_bone_keyframes");
+    expect(guideRes.result.content[0]?.text).toContain("apply_motion_ops");
+    expect(guideRes.result.content[0]?.text).not.toContain("upsert_bone_keyframes");
+    expect(guideRes.result.content[0]?.text).not.toContain("upsert_mesh_keyframes");
+    expect(guideRes.result.content[0]?.text).not.toContain("set_attack_window");
     const guideStructured = guideRes.result.structuredContent as {
       conventions: { coordinateSystem: { space: string }; angleUnit: string };
       conversionChecklist: string[];
       examples: {
         upsert_character: Record<string, unknown>;
-        upsert_bone_keyframes: Record<string, unknown>;
-        upsert_mesh_keyframes: Record<string, unknown>;
-        set_attack_window: Record<string, unknown>;
+        apply_motion_ops: Record<string, unknown>;
       };
     };
     expect(guideStructured.conventions.coordinateSystem.space).toBe("y-up");
     expect(guideStructured.conventions.angleUnit).toContain("deg");
     expect(guideStructured.conversionChecklist.length).toBeGreaterThanOrEqual(5);
     expect(guideStructured.examples.upsert_character).toBeDefined();
-    expect(guideStructured.examples.upsert_bone_keyframes).toBeDefined();
-    expect(guideStructured.examples.upsert_mesh_keyframes).toBeDefined();
-    expect(guideStructured.examples.set_attack_window).toBeDefined();
+    expect(guideStructured.examples.apply_motion_ops).toBeDefined();
 
     // 2. Rejects malformed animations in upsert_character and does NOT persist the character
     const nonArrayTrackRes = await callMcp("upsert_character", {
@@ -2868,7 +2869,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(warnRes.result.content[0]?.text).toContain("Warnings (");
   });
 
-  it("allows omitting animations in upsert_character and creates target animation via set_attack_window", async () => {
+  it("allows omitting animations in upsert_character and creates target animation via apply_motion_ops", async () => {
     const env = createTestEnv();
     const callMcp = async (name: string, args: Record<string, unknown>) => {
       const res = await callWorker(env, "/mcp", {
@@ -2899,19 +2900,24 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     expect(createRes.result.isError).not.toBe(true);
     expect(createRes.result.structuredContent?.animationNames).toEqual([]);
 
-    const attackRes = await callMcp("set_attack_window", {
+    const attackRes = await callMcp("apply_motion_ops", {
       characterId: "no_dummy_anim_char",
       animationName: "slash_main",
-      durationFrames: 24,
-      hitbox: {
-        boneId: "root",
-        startFrame: 4,
-        endFrame: 10,
-        x: 30,
-        y: 20,
-        w: 40,
-        h: 30,
-      },
+      ops: [
+        { op: "set_meta", durationFrames: 24 },
+        {
+          op: "upsert_box",
+          id: "hitbox_main",
+          type: "hitbox",
+          boneId: "root",
+          startFrame: 4,
+          endFrame: 10,
+          x: 30,
+          y: 20,
+          w: 40,
+          h: 30,
+        },
+      ],
     });
     expect(attackRes.result.isError).not.toBe(true);
 
@@ -3066,8 +3072,7 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
       json.result.structuredContent?.conventions?.animationCreation ?? "";
     expect(animationCreation).not.toContain("placeholder_idle");
     expect(animationCreation.toLowerCase()).toContain("omit");
-    expect(animationCreation).toContain("upsert_bone_keyframes");
-    expect(animationCreation).toContain("set_attack_window");
+    expect(animationCreation).toContain("apply_motion_ops");
     expect(
       json.result.structuredContent?.examples?.upsert_character,
     ).not.toHaveProperty("animations");
@@ -3805,5 +3810,208 @@ describe("apps/worker REST API, ZIP import, and remote MCP", () => {
     const missingChar = await callGuide({ characterId: "does_not_exist" });
     expect(missingChar.result.isError).toBe(true);
     expect(missingChar.result.content[0].text).toContain("Character not found");
+  });
+
+  it("supports apply_motion_ops (dryRun, rollback, deletions), inspect_motion_frame, analyze_motion, and rejects removed legacy tools", async () => {
+    const env = createTestEnv();
+    const dragon = createSampleDragon();
+    await callWorker(env, "/api/characters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dragon),
+    });
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const res = await callWorker(env, "/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        result: {
+          content: Array<{ type: string; text: string }>;
+          structuredContent?: Record<string, unknown>;
+          isError?: boolean;
+        };
+      };
+    };
+
+    // 1. Removed legacy tools must return Unknown MCP tool error
+    for (const legacyTool of [
+      "upsert_bone_keyframes",
+      "upsert_mesh_keyframes",
+      "set_attack_window",
+    ]) {
+      const res = await callMcp(legacyTool, {
+        characterId: "enemy_dragon",
+        animationName: "idle",
+      });
+      expect(res.result.isError).toBe(true);
+      expect(res.result.content[0]?.text).toContain("Unknown MCP tool");
+    }
+
+    // 2. dryRun validates and previews diff/analysis without persisting
+    const dryRes = await callMcp("apply_motion_ops", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+      dryRun: true,
+      ops: [
+        { op: "set_meta", durationFrames: 20, loop: false },
+        { op: "upsert_bone_key", boneId: "wing", frame: 0, rot: 0 },
+        { op: "upsert_bone_key", boneId: "wing", frame: 5, rot: 90, ease: "cubic-out" },
+      ],
+    });
+    expect(dryRes.result.isError).not.toBe(true);
+    expect(dryRes.result.content).toHaveLength(1);
+    expect(dryRes.result.content[0].text).toContain("[DRY-RUN]");
+    expect(dryRes.result.structuredContent?.dryRun).toBe(true);
+    expect(dryRes.result.structuredContent?.appliedCount).toBe(3);
+    const afterDryGet = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/slash_test",
+    );
+    expect(afterDryGet.status).toBe(404);
+
+    // 3. Normal execution across bone/mesh/slotOrder/phases/box/events
+    const applyRes = await callMcp("apply_motion_ops", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+      ops: [
+        { op: "set_meta", durationFrames: 24, loop: false },
+        {
+          op: "set_phases",
+          phases: [
+            { name: "anticipation", startFrame: 0, endFrame: 5 },
+            { name: "active", startFrame: 6, endFrame: 12 },
+            { name: "recovery", startFrame: 13, endFrame: 23 },
+          ],
+        },
+        { op: "upsert_bone_key", boneId: "root", frame: 0, x: 0, y: 0, rot: 0 },
+        { op: "upsert_bone_key", boneId: "wing", frame: 0, rot: -20, ease: "cubic-in" },
+        { op: "upsert_bone_key", boneId: "wing", frame: 6, rot: 65, ease: "cubic-out" },
+        {
+          op: "upsert_mesh_key",
+          slotId: "slot_wing",
+          frame: 6,
+          offsets: [{ c: 2, r: 1, dx: 8, dy: -4 }],
+        },
+        {
+          op: "upsert_slot_order_key",
+          slotId: "slot_wing",
+          frame: 6,
+          zOrder: 5,
+        },
+        {
+          op: "upsert_box",
+          id: "hb_wing",
+          type: "hitbox",
+          boneId: "wing",
+          startFrame: 6,
+          endFrame: 12,
+          x: 20,
+          y: 10,
+          w: 50,
+          h: 40,
+          payload: { damage: 15 },
+        },
+        { op: "upsert_event", frame: 6, name: "play_se", params: { cue: "slash" } },
+      ],
+    });
+    expect(applyRes.result.isError).not.toBe(true);
+    expect(applyRes.result.content).toHaveLength(1);
+    expect(applyRes.result.structuredContent?.appliedCount).toBe(9);
+
+    // 4. Invalid op alongside valid ops rolls back atomically without partial persistence
+    const badRes = await callMcp("apply_motion_ops", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+      ops: [
+        { op: "upsert_bone_key", boneId: "wing", frame: 10, rot: 12 },
+        { op: "upsert_bone_key", boneId: "unknown_bone", frame: 12, rot: 30 },
+      ],
+    });
+    expect(badRes.result.isError).toBe(true);
+    expect(badRes.result.content[0].text).toContain("unknown_bone");
+    const afterBadAnim = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/slash_test",
+    );
+    const afterBadJson = (await afterBadAnim.json()) as { animation: AnimationSpec };
+    expect(afterBadJson.animation.boneTracks.wing.map((k) => k.frame)).toEqual([0, 6]);
+    expect(afterBadJson.animation.boneTracks.wing.every((k) => k._aiEdited === true)).toBe(true);
+    expect(afterBadJson.animation.meshTracks.slot_wing[0]._aiEdited).toBe(true);
+    expect(afterBadJson.animation.slotOrderTracks.slot_wing[0]._aiEdited).toBe(true);
+
+    // 5. inspect_motion_frame returns compact text and accurate structured inspection
+    const inspectRes = await callMcp("inspect_motion_frame", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+      frame: 6,
+      boneIds: ["wing"],
+      includeSlots: true,
+    });
+    expect(inspectRes.result.isError).not.toBe(true);
+    expect(inspectRes.result.content).toHaveLength(1);
+    const inspection = inspectRes.result.structuredContent?.inspection as {
+      frame: number;
+      phases: string[];
+      bones: Array<{ boneId: string; local: { rot: number }; world: { rot: number } }>;
+      activeBoxes: Array<{ id: string }>;
+      events: Array<{ name: string }>;
+      slotOrder?: Array<{ slotId: string; zOrder: number }>;
+    };
+    expect(inspection.frame).toBe(6);
+    expect(inspection.phases).toEqual(["active"]);
+    expect(inspection.bones).toHaveLength(1);
+    expect(inspection.bones[0].boneId).toBe("wing");
+    expect(inspection.bones[0].local.rot).toBeCloseTo(65, 4);
+    expect(inspection.activeBoxes.map((b) => b.id)).toEqual(["hb_wing"]);
+    expect(inspection.events.map((e) => e.name)).toEqual(["play_se"]);
+    expect(inspection.slotOrder?.find((s) => s.slotId === "slot_wing")?.zOrder).toBe(5);
+
+    // 6. analyze_motion returns compact text and accurate structured analysis
+    const analyzeRes = await callMcp("analyze_motion", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+    });
+    expect(analyzeRes.result.isError).not.toBe(true);
+    expect(analyzeRes.result.content).toHaveLength(1);
+    const analysis = analyzeRes.result.structuredContent?.analysis as {
+      durationFrames: number;
+      hitboxRanges: Array<{ boxId: string; ranges: Array<[number, number]> }>;
+      movingBones: Array<{ boneId: string }>;
+    };
+    expect(analysis.durationFrames).toBe(24);
+    expect(analysis.hitboxRanges).toEqual([
+      { boxId: "hb_wing", boneId: "wing", ranges: [[6, 12]] },
+    ]);
+    expect(analysis.movingBones.map((b) => b.boneId)).toContain("wing");
+
+    // 7. Deletion ops remove keyframes
+    const delRes = await callMcp("apply_motion_ops", {
+      characterId: "enemy_dragon",
+      animationName: "slash_test",
+      ops: [
+        { op: "delete_bone_key", boneId: "wing", frame: 6 },
+        { op: "delete_mesh_key", slotId: "slot_wing", frame: 6 },
+        { op: "delete_slot_order_key", slotId: "slot_wing", frame: 6 },
+      ],
+    });
+    expect(delRes.result.isError).not.toBe(true);
+    expect(delRes.result.structuredContent?.appliedCount).toBe(3);
+    const afterDelAnim = await callWorker(
+      env,
+      "/api/characters/enemy_dragon/animations/slash_test",
+    );
+    const afterDelJson = (await afterDelAnim.json()) as { animation: AnimationSpec };
+    expect(afterDelJson.animation.boneTracks.wing.map((k) => k.frame)).toEqual([0]);
+    expect(afterDelJson.animation.meshTracks.slot_wing).toBeUndefined();
+    expect(afterDelJson.animation.slotOrderTracks.slot_wing).toBeUndefined();
   });
 });

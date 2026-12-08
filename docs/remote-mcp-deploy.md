@@ -121,12 +121,12 @@ claude mcp add --transport http motion-editor https://YOUR_WORKER_URL/mcp \
 ```text
 ゲームの `src/entities/sky_wyvern.ts` の部位・ボーン構成をもとに、
 Remote MCP (motion-editor) の `upsert_character` でキャラクター `sky_wyvern` を登録し、
-`upsert_bone_keyframes` と `set_attack_window` で `dive_attack` の初期モーションを作成してください。
+`apply_motion_ops` で `dive_attack` の初期モーションを作成してください。
 ```
 
 ### 4.2 ツール → ゲームへ反映（差分確認・コード更新）
 
-1. **AI が初期モーションを生成**（`create_snapshot(source="ai")` → `upsert_bone_keyframes` / `set_attack_window` 等）
+1. **AI が初期モーションを生成**（`create_snapshot(source="ai")` → `apply_motion_ops` → `analyze_motion` / `inspect_motion_frame` 等）
 2. **人間が Web UI で微調整**（タイムライン・ボーン・ヒットボックスを調整）
 3. **Web UI ヘッダーの「AI用スナップショット」をクリック**し、変更メモ（例: `攻撃発生を2F早めた・ヒットボックス拡大`）を入力して保存
 4. **ゲーム実装リポジトリ側の Claude に以下を依頼**:

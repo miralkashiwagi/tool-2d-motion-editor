@@ -193,7 +193,7 @@ const FEEDBACK_RECIPES: FeedbackRecipe[] = [
     fixOperations: [
       "anticipation フェーズで逆方向へ大きく引く（肩・胴体・武器を 15〜35° 引き、root.y も下げて 'cubic-in' で溜める）。",
       "active フェーズを 3〜6f（60fps）へ圧縮し、一気に目標角度を振り切る（'cubic-out'）。",
-      "ヒット瞬間に 'stepped' を使って 2〜4f ポーズを固定（ヒットストップ）し、set_attack_window の phases / hitbox と同期させる。",
+      "ヒット瞬間に 'stepped' を使って 2〜4f ポーズを固定（ヒットストップ）し、apply_motion_ops（set_phases / upsert_box）の phases / hitbox と同期させる。",
     ],
     exampleDelta:
       "anticipation F0..F12 (rot: -45, ease: 'cubic-in') -> active F12..F16 (rot: 85, ease: 'stepped') -> hitstop F16..F19 (rot: 85, ease: 'cubic-out') -> follow-through F22 (rot: 95)",
@@ -267,7 +267,7 @@ const FEEDBACK_RECIPES: FeedbackRecipe[] = [
     fixOperations: [
       "親ボーン → 中間ボーン → 末端ボーン（arm/weapon/tail/hair/cape）の順に、到達・反転ピークフレームを 2〜4f ずつ後ろへずらす。",
       "親が急停止した後も、子ボーンは進行方向へ 3〜5f 行き過ぎてから遅れて戻るようにキーを追加する。",
-      "meshCols/meshRows > 1 のパーツには upsert_mesh_keyframes（meshTracks[slotId]）を使い、先端側の頂点（c/r の端）を画像ローカル座標（+x右, +y下, px）で移動と逆方向にたわませる。",
+      "meshCols/meshRows > 1 のパーツには apply_motion_ops（upsert_mesh_key / meshTracks[slotId]）を使い、先端側の頂点（c/r の端）を画像ローカル座標（+x右, +y下, px）で移動と逆方向にたわませる。",
     ],
     exampleDelta:
       "torso peak F10 -> upper_arm peak F12 (+2f) -> forearm/weapon peak F14 (+4f); meshOffsets 先端 dx: -12, dy: 6 at F12",
@@ -350,11 +350,11 @@ const FEEDBACK_RECIPES: FeedbackRecipe[] = [
     cause:
       "root 以外の通常関節ボーン（arm, leg, head 等）のキーフレームで x, y を bindPose から動かしてしまっている、または差分値のつもりで x, y=0 等を上書きした。",
     fixOperations: [
-      "root 以外の関節ボーンの boneTracks では x, y を bindPose.x, bindPose.y に固定する（upsert_bone_keyframes では x, y を省略すれば既存/bindPose が維持される）。",
+      "root 以外の関節ボーンの boneTracks では x, y を bindPose.x, bindPose.y に固定する（apply_motion_ops の upsert_bone_key では x, y を省略すれば既存/bindPose が維持される）。",
       "キャラクター全体の移動・ジャンプ・沈み込みはすべて root ボーンの x, y に集約する。",
     ],
     exampleDelta:
-      "upsert_bone_keyframes({ boneId: 'forearm', frame: 10, rot: 45, ease: 'cubic-out' }) // x, y は省略して bindPose を維持",
+      "apply_motion_ops({ ..., ops: [{ op: 'upsert_bone_key', boneId: 'forearm', frame: 10, rot: 45, ease: 'cubic-out' }] }) // x, y は省略して bindPose を維持",
   },
   {
     id: "loop_seam_pop",
@@ -462,10 +462,10 @@ const FEEDBACK_RECIPES: FeedbackRecipe[] = [
       "camera_shake",
     ],
     cause:
-      "最大伸展ポーズの静止（ヒットストップ）がなく振り抜きが素通りしており、set_attack_window の boxes とヒット演出 events のフレームも同期していない。",
+      "最大伸展ポーズの静止（ヒットストップ）がなく振り抜きが素通りしており、apply_motion_ops（upsert_box / upsert_event）の boxes とヒット演出 events のフレームも同期していない。",
     fixOperations: [
       "インパクト最大伸展ポーズを ease: 'stepped' または同一値キーで 2〜4f（強攻撃は 5〜8f）保持してヒットストップ感を演出する。",
-      "set_attack_window の boxes（startFrame..endFrame）を振り抜きフレームに厳密一致させ、ヒットフレームに events（hit_impact / camera_shake / play_se）を配置する。",
+      "apply_motion_ops の upsert_box（startFrame..endFrame）を振り抜きフレームに厳密一致させ、ヒットフレームに upsert_event（hit_impact / camera_shake / play_se）を配置する。",
       "ヒットストップ直後に進行方向と逆向きへ微小なリコイル（2〜5° 戻し）を入れてから recovery へ戻す。",
     ],
     exampleDelta:
@@ -756,7 +756,7 @@ const VISUAL_CRITIQUE_RUBRIC: {
   steps: [
     "1. 動画またはコンタクトシート左上の焼き込みフレーム番号（例: `F00`, `F12`）とフェーズ名ラベルから、違和感がある具体的なフレーム番号・区間を特定する。",
     "2. 下記の4観点（シルエット / 重心・接地 / タイミング・緩急 / 軌跡・二次動作の遅れ）で原因を診断し、該当するフィードバックレシピと照合する。",
-    "3. 修正対象となる具体的な `boneId` / `slotId`、フレーム番号、変更後の `rot`/`x`/`y`/`sx`/`sy`/`ease`/`offsets` を言語化したうえで、`create_snapshot` → `upsert_bone_keyframes` / `upsert_mesh_keyframes` / `set_attack_window` → `get_motion_diff` の順で修正と検証を行う。",
+    "3. 修正対象となる具体的な `boneId` / `slotId`、フレーム番号、変更後の `rot`/`x`/`y`/`sx`/`sy`/`ease`/`offsets` を言語化したうえで、`create_snapshot` → `apply_motion_ops` → `analyze_motion` / `inspect_motion_frame` → `get_motion_diff` の順で修正と検証を行う。",
   ],
   criteria: [
     {
@@ -895,10 +895,10 @@ export function buildMotionCraftGuideData(
       "y-up (+x forward in facing direction, +y up, origin (0, 0) at character feet)",
     angleUnit: "deg (counter-clockwise CCW positive); rot=0 points along +Y (upward)",
     boneTrackSemantics:
-      "boneTracks and upsert_bone_keyframes (x, y, rot, sx, sy) are parent-local ABSOLUTE values (NOT deltas from bindPose). Omitted fields fall back to existing keyframe at the same frame or bindPose.",
+      "boneTracks and apply_motion_ops (upsert_bone_key: x, y, rot, sx, sy) are parent-local ABSOLUTE values (NOT deltas from bindPose). Omitted fields fall back to existing keyframe at the same frame or bindPose.",
     easingValues: [...EASINGS],
     meshSpace:
-      "meshTracks[slotId] / upsert_mesh_keyframes use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, px).",
+      "meshTracks[slotId] / apply_motion_ops (upsert_mesh_key) use c (0..meshCols-1), r (0..meshRows-1), dx, dy in part image-local space (+x right, +y down, px).",
     defaultFps: 60,
   };
 
@@ -910,7 +910,8 @@ export function buildMotionCraftGuideData(
     ],
     stage2AuthoringAndVerification: [
       "編集前に必ず `create_snapshot` を取得してロールバック可能にする。",
-      "`upsert_bone_keyframes` / `upsert_mesh_keyframes` / `set_attack_window` でキーフレーム・フェーズ・ヒットボックスを更新する。",
+      "`apply_motion_ops` でキーフレーム・メッシュ・スロット順・フェーズ・ヒットボックス・イベントをまとめて更新する（必要に応じて `dryRun: true` で事前検証）。",
+      "`analyze_motion`（スパイク・ループ連続性・攻撃判定同期・整合性の診断）と `inspect_motion_frame`（主要フレームのワールド座標・先端位置・ボックス位置確認）で自己点検する。",
       "変更後に `get_motion_diff` を呼び出し、変更差分・意図しないトラック書き換え・人間ノートとの整合を確認する。",
     ],
   };
@@ -937,11 +938,11 @@ export function buildMotionCraftGuideData(
     overshootAndFollowThrough:
       "目標角度でピタッと即停止させない。目標姿勢より進行方向へ 5〜15% 行き過ぎたキーを打ち（`cubic-out`）、その 3〜6f 後に目標角度へ戻す（`cubic-in-out`）ことで重さと余韻を生む。",
     secondaryMotionOverlapLag:
-      "親ボーン（`root`/`torso`）→ 中間ボーン（`upper_arm`/`shoulder`）→ 子ボーン・末端（`forearm`/`weapon`/`tail`/`hair`/`cape`）の順に、ピークフレームを **2〜4 フレームずつ遅らせる**。柔らかいパーツは `meshTracks`（`upsert_mesh_keyframes`）で先端グリッド頂点も移動と逆方向へ遅らせてたわませる。",
+      "親ボーン（`root`/`torso`）→ 中間ボーン（`upper_arm`/`shoulder`）→ 子ボーン・末端（`forearm`/`weapon`/`tail`/`hair`/`cape`）の順に、ピークフレームを **2〜4 フレームずつ遅らせる**。柔らかいパーツは `meshTracks`（`apply_motion_ops` の `upsert_mesh_key`）で先端グリッド頂点も移動と逆方向へ遅らせてたわませる。",
     weightGroundingSquashStretch:
       "原点 `(0, 0)` が足元（y-up）。接地足が浮いたり滑ったりしないよう、`root.y` の上下と脚ボーンの `rot` を必ず連動させる。着地・踏切・強攻撃では `root.y` の沈み込みと軽い体積保存スクワッシュ＆ストレッチ（例: `sx: 1.08, sy: 0.92`、伸びは `sx: 0.94, sy: 1.08`）を 2〜5f だけ入れ、直後に `(1, 1)` へ戻す。",
     jointBoneRules:
-      "通常の関節ボーンは **`rot`（deg CCW+、`rot=0` は `+Y` 上向き）を動かし、`x, y` は `bindPose` を維持**する（全体の平行移動・ジャンプ・沈み込みは `root` で行う）。`boneTracks` の値は `bindPose` からの差分ではなく**親ローカル絶対値**。`upsert_bone_keyframes` で `x, y` を省略すれば既存キーまたは `bindPose` が自動維持される。",
+      "通常の関節ボーンは **`rot`（deg CCW+、`rot=0` は `+Y` 上向き）を動かし、`x, y` は `bindPose` を維持**する（全体の平行移動・ジャンプ・沈み込みは `root` で行う）。`boneTracks` の値は `bindPose` からの差分ではなく**親ローカル絶対値**。`apply_motion_ops`（`upsert_bone_key`）で `x, y` を省略すれば既存キーまたは `bindPose` が自動維持される。",
     loopContinuity:
       "`loop: true` のアニメーションでは、`frame: 0` と最終フレーム（`durationFrames`）の姿勢（`x, y, rot, sx, sy` および `offsets`）を滑らかに一致させ、境界区間の `ease` を `cubic-in-out` 等にして繋ぎ目のガクつきを防ぐ。",
   };
@@ -1020,7 +1021,7 @@ export function buildMotionCraftGuideData(
   } else if (animationName) {
     mdLines.push(
       `## Target Animation Name: \`${animationName}\``,
-      "- *(Animation does not exist on the server yet — design phases and tracks before authoring with `upsert_bone_keyframes` / `set_attack_window`.)*",
+      "- *(Animation does not exist on the server yet — design phases and tracks before authoring with `apply_motion_ops`.)*",
       "",
     );
   }
@@ -1103,7 +1104,7 @@ export function buildDesignNaturalMotionPromptText(params: {
     "2. **Author & verify**:",
     "   - If the animation already exists, call `create_snapshot` first.",
     "   - Remember: y-up, deg CCW+, `rot=0` points along `+Y`, `boneTracks` are parent-local ABSOLUTE values (keep joint `x, y` at `bindPose` and move translation via `root`), and valid `ease` values are `linear`, `stepped`, `cubic-in`, `cubic-out`, `cubic-in-out`.",
-    "   - Apply anticipation, overshoot (5-15% + 3-6f settle), 2-4f secondary lag (and `upsert_mesh_keyframes` for soft parts), then call `get_motion_diff`.",
+    "   - Apply anticipation, overshoot (5-15% + 3-6f settle), 2-4f secondary lag (and `upsert_mesh_key` for soft parts) via `apply_motion_ops`, run `analyze_motion` and `inspect_motion_frame` on key frames to verify pose/timing/hitboxes, then call `get_motion_diff`.",
     "",
     guide.markdown,
   ];
@@ -1134,7 +1135,7 @@ export function buildRefineMotionFeedbackPromptText(params: {
     "2. Diagnose using the 4 visual critique criteria (Silhouette, Weight & Grounding, Timing & Easing, Arcs & Secondary Lag) and the matched feedback recipes below.",
     "3. Call `get_animation` (and `get_character_rig` if needed) to inspect current keyframe values.",
     "4. Call `create_snapshot` BEFORE editing.",
-    "5. Explicitly state which `boneId`/`slotId`, frame numbers, and absolute parent-local values (`rot`, `x`, `y`, `sx`, `sy`, `ease`, `offsets`) you are modifying, apply changes with `upsert_bone_keyframes` / `upsert_mesh_keyframes` / `set_attack_window`, and verify with `get_motion_diff`.",
+    "5. Explicitly state which `boneId`/`slotId`, frame numbers, and absolute parent-local values (`rot`, `x`, `y`, `sx`, `sy`, `ease`, `offsets`) you are modifying, apply changes with `apply_motion_ops`, self-check with `analyze_motion` / `inspect_motion_frame`, and verify with `get_motion_diff`.",
     "",
     guide.markdown,
   ];
